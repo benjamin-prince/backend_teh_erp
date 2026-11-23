@@ -366,9 +366,17 @@ def create_finance_expense(
         acc = db.query(MoneyAccount).filter_by(id=body.money_account_id, company_id=current_user.company_id).first()
         if acc:
             acc.current_balance = float(acc.current_balance or 0) - amount_base
+    _sync_container_spent(db, record, current_user.company_id)
     db.commit()
     db.refresh(record)
     return record
+
+
+def _sync_container_spent(db: Session, rec: FinanceExpense, company_id: int) -> None:
+    """An expense linked to a container is a container cost: keep total_spent in step."""
+    if rec.ref_model == "container" and rec.ref_id:
+        from app.modules.containers.costs import recalc_container_spent
+        recalc_container_spent(db, rec.ref_id, company_id)
 
 
 @router.delete("/expenses/{expense_id}", status_code=204)
@@ -377,10 +385,17 @@ def delete_finance_expense(
     db: Session = Depends(get_db),
     current_user=Depends(require_permission("finance:expenses")),
 ):
-    rec = db.query(FinanceExpense).filter_by(id=expense_id, company_id=current_user.company_id, is_active=True).first()
+    rec = db.query(FinanceExpense).filter_by(
+        id=expense_id, company_id=current_user.company_id, deleted_at=None,
+    ).first()
     if not rec:
         raise HTTPException(404, "Expense not found")
     rec.deleted_at = datetime.utcnow()
+    if rec.money_account_id:  # create always debits the account, so delete always credits it back
+        acc = db.query(MoneyAccount).filter_by(id=rec.money_account_id, company_id=current_user.company_id).first()
+        if acc:
+            acc.current_balance = float(acc.current_balance or 0) + float(rec.amount_base or 0)
+    _sync_container_spent(db, rec, current_user.company_id)
     db.commit()
 
 

@@ -14,6 +14,12 @@ from app.core.dependencies import get_current_user
 from app.core.security import verify_password
 from app.modules.cargo.models import Shipment, TrackingEvent
 from app.modules.finance.models import Invoice, Expense
+from app.modules.finance.extended_models import FinanceExpense, MoneyAccount
+from app.modules.containers.costs import (
+    CONTAINER_COST_CATEGORIES,
+    CUSTOMS_CATEGORIES,
+    recalc_container_spent,
+)
 from app.modules.containers.models import (
     CONTAINER_TO_SHIPMENT_STATUS,
     CONTAINER_TO_TRACKING_EVENT,
@@ -345,6 +351,16 @@ class ShipmentOut(BaseModel):
     declared_value: Optional[float]
     content_description: Optional[str]
     created_at: datetime
+
+
+@router.get("/cost-categories")
+def list_container_cost_categories(
+    current_user: User = Depends(get_current_user),
+):
+    return [
+        {"value": k, "label": v, "is_customs": k in CUSTOMS_CATEGORIES}
+        for k, v in CONTAINER_COST_CATEGORIES.items()
+    ]
 
 
 @router.get("/generate-number")
@@ -771,11 +787,44 @@ def remove_shipment(
 
 class ContainerExpenseCreate(BaseModel):
     category: str
-    description: str
+    description: Optional[str] = None
     amount: float
-    currency: str = "USD"
+    currency: str = "XAF"
+    exchange_rate: float = 1.0           # to XAF
     payment_method: Optional[str] = "cash"
+    money_account_id: Optional[int] = None
+    status: str = "paid"                 # paid | pending
     expense_date: Optional[date] = None
+    notes: Optional[str] = None
+    receipt_url: Optional[str] = None
+
+
+def _next_expense_number(db: Session, company_id: int) -> str:
+    # Same EXP-YYYY-MM-NNNN numbering as Finance → Dépenses.
+    from app.modules.finance.extended_router import _next_number
+    return _next_number(db, FinanceExpense, FinanceExpense.company_id, "EXP", company_id)
+
+
+def _expense_out(e: FinanceExpense) -> dict:
+    return {
+        "id": e.id,
+        "source": "finance",
+        "expense_number": e.expense_number,
+        "category": e.category,
+        "category_label": CONTAINER_COST_CATEGORIES.get(e.category, e.category),
+        "is_customs": e.category in CUSTOMS_CATEGORIES,
+        "description": e.description,
+        "amount": float(e.amount or 0),
+        "currency": e.currency,
+        "exchange_rate": float(e.exchange_rate or 1),
+        "amount_base": float(e.amount_base or 0),
+        "payment_method": e.payment_method,
+        "money_account_id": e.money_account_id,
+        "status": e.status,
+        "notes": e.notes,
+        "receipt_url": e.receipt_url,
+        "expense_date": e.date.isoformat() if e.date else None,
+    }
 
 
 @router.post("/{cid}/expenses", status_code=status.HTTP_201_CREATED)
@@ -787,40 +836,64 @@ def add_container_expense(
 ):
     container = _get(db, cid, current_user.company_id)
 
-    from datetime import timezone
-    exp_date = datetime.combine(payload.expense_date, datetime.min.time()) if payload.expense_date else datetime.utcnow()
+    if payload.category not in CONTAINER_COST_CATEGORIES:
+        raise HTTPException(422, f"Unknown container cost category '{payload.category}'.")
+    if payload.amount <= 0:
+        raise HTTPException(422, "Amount must be greater than zero.")
+    if payload.exchange_rate <= 0:
+        raise HTTPException(422, "Exchange rate must be greater than zero.")
+    if payload.status not in ("paid", "pending"):
+        raise HTTPException(422, "Status must be 'paid' or 'pending'.")
 
-    expense = Expense(
+    account = None
+    if payload.money_account_id:
+        account = db.query(MoneyAccount).filter_by(
+            id=payload.money_account_id,
+            company_id=current_user.company_id,
+            is_active=True,
+        ).first()
+        if not account:
+            raise HTTPException(404, "Money account not found")
+
+    label = CONTAINER_COST_CATEGORIES[payload.category]
+    description = (payload.description or "").strip() or f"{label} — {container.container_number}"
+    exp_date = (
+        datetime.combine(payload.expense_date, datetime.min.time())
+        if payload.expense_date else datetime.utcnow()
+    )
+    amount_base = round(payload.amount * payload.exchange_rate, 2)
+
+    expense = FinanceExpense(
         company_id=current_user.company_id,
         branch_id=getattr(current_user, "branch_id", None),
-        created_by=current_user.id,
+        expense_number=_next_expense_number(db, current_user.company_id),
+        date=exp_date,
+        description=description,
         category=payload.category,
-        description=payload.description,
-        amount=payload.amount,
-        currency=payload.currency,
-        payment_method=payload.payment_method,
-        expense_date=exp_date,
         ref_model="container",
         ref_id=cid,
+        ref_label=container.container_number,
+        amount=payload.amount,
+        currency=(payload.currency or "XAF").upper(),
+        exchange_rate=payload.exchange_rate,
+        amount_base=amount_base,
+        payment_method=payload.payment_method,
+        money_account_id=account.id if account else None,
+        status=payload.status,
+        notes=payload.notes,
+        receipt_url=payload.receipt_url,
+        created_by=current_user.id,
     )
     db.add(expense)
-    db.flush()
 
-    # Recalculate container total_spent from all linked expenses
-    total_spent = db.execute(
-        select(func.sum(Expense.amount)).where(
-            Expense.ref_model == "container",
-            Expense.ref_id == cid,
-            Expense.deleted_at.is_(None),
-        )
-    ).scalar_one() or 0
+    if account:
+        account.current_balance = float(account.current_balance or 0) - amount_base
 
-    container.total_spent = float(total_spent)
+    total_spent = recalc_container_spent(db, cid, current_user.company_id)
     db.commit()
+    db.refresh(expense)
 
-    return {"id": expense.id, "amount": float(expense.amount), "currency": expense.currency,
-            "category": expense.category, "description": expense.description,
-            "container_total_spent": float(total_spent)}
+    return {**_expense_out(expense), "container_total_spent": total_spent}
 
 
 @router.get("/{cid}/expenses")
@@ -830,14 +903,80 @@ def list_container_expenses(
     current_user: User = Depends(get_current_user),
 ):
     _get(db, cid, current_user.company_id)
-    expenses = db.execute(
+
+    rows = [
+        _expense_out(e)
+        for e in db.execute(
+            select(FinanceExpense).where(
+                FinanceExpense.company_id == current_user.company_id,
+                FinanceExpense.ref_model == "container",
+                FinanceExpense.ref_id == cid,
+                FinanceExpense.deleted_at.is_(None),
+            )
+        ).scalars().all()
+    ]
+
+    # Costs recorded before container costs moved to finance_expenses.
+    for e in db.execute(
         select(Expense).where(
+            Expense.company_id == current_user.company_id,
             Expense.ref_model == "container",
             Expense.ref_id == cid,
             Expense.deleted_at.is_(None),
-        ).order_by(Expense.expense_date.desc())
-    ).scalars().all()
-    return [{"id": e.id, "category": e.category, "description": e.description,
-             "amount": float(e.amount), "currency": e.currency,
-             "payment_method": e.payment_method,
-             "expense_date": e.expense_date.isoformat() if e.expense_date else None} for e in expenses]
+        )
+    ).scalars().all():
+        rows.append({
+            "id": e.id,
+            "source": "legacy",
+            "expense_number": None,
+            "category": e.category,
+            "category_label": CONTAINER_COST_CATEGORIES.get(e.category, e.category),
+            "is_customs": e.category in CUSTOMS_CATEGORIES,
+            "description": e.description,
+            "amount": float(e.amount or 0),
+            "currency": e.currency,
+            "exchange_rate": 1.0,
+            "amount_base": float(e.amount or 0),
+            "payment_method": e.payment_method,
+            "money_account_id": None,
+            "status": "paid",
+            "notes": None,
+            "receipt_url": e.receipt_url,
+            "expense_date": e.expense_date.isoformat() if e.expense_date else None,
+        })
+
+    rows.sort(key=lambda r: r["expense_date"] or "", reverse=True)
+    return rows
+
+
+@router.delete("/{cid}/expenses/{eid}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_container_expense(
+    cid: int,
+    eid: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    _get(db, cid, current_user.company_id)
+
+    expense = db.query(FinanceExpense).filter_by(
+        id=eid,
+        company_id=current_user.company_id,
+        ref_model="container",
+        ref_id=cid,
+        deleted_at=None,
+    ).first()
+    if not expense:
+        raise HTTPException(404, "Cost not found on this container")
+
+    expense.deleted_at = datetime.utcnow()
+
+    # Give the money back to the account it was paid from.
+    if expense.money_account_id:
+        account = db.query(MoneyAccount).filter_by(
+            id=expense.money_account_id, company_id=current_user.company_id,
+        ).first()
+        if account:
+            account.current_balance = float(account.current_balance or 0) + float(expense.amount_base or 0)
+
+    recalc_container_spent(db, cid, current_user.company_id)
+    db.commit()
