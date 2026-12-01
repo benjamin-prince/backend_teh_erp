@@ -269,6 +269,18 @@ class OrderUpdate(BaseModel):
 class SkipBrBody(BaseModel):
     reason: str
 
+
+# What changes an order's amount: its lines (unit prices), the agreed lot price, the tax and the discount.
+# Only an admin (superadmin) changes these, at any stage; everyone with orders:update keeps the rest
+# (status, delivery, notes, terms).
+PRICE_FIELDS = ("items", "price_mode", "fixed_total", "discount_amount",
+                "tax_type", "tax_rate", "price_inclusive", "apply_tva")
+
+
+def price_fields_touched(body: "OrderUpdate") -> list[str]:
+    return [f for f in PRICE_FIELDS if getattr(body, f) is not None]
+
+
 @router.patch("/orders/{order_id}")
 def update_order(
     order_id: int, body: OrderUpdate, db: Session = Depends(get_db),
@@ -277,6 +289,8 @@ def update_order(
     o = db.query(Order).filter_by(id=order_id, deleted_at=None).first()
     if not o:
         raise HTTPException(404, "Order not found")
+    if price_fields_touched(body) and not current_user.is_superadmin:
+        raise HTTPException(403, "Only an admin can change an order's prices (items, final price, tax or discount).")
     recompute = False
 
     if body.customer_id is not None:
