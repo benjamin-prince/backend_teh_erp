@@ -1,32 +1,14 @@
 #!/usr/bin/env bash
-# Deploy backend: build locally → push to Docker Hub → pull on VPS
+# Deploy the backend: push main to GitHub. GitHub Actions (.github/workflows/deploy.yml) builds the
+# image, pushes it to ghcr.io/benjamin-prince/tehtek-backend and redeploys it on the VPS.
+# Docker Hub (boulaz2002/tehtek-backend) is no longer used.
 set -euo pipefail
-
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-cd "$SCRIPT_DIR"
-
-SSH_KEY="$HOME/LightsailDefaultKey-us-east-1.pem"
-VPS="ubuntu@35.170.65.61"
-REMOTE_DIR="/opt/backend"
-IMAGE="boulaz2002/tehtek-backend:latest"
+cd "$(dirname "${BASH_SOURCE[0]}")"
 
 echo "==> Pushing code to GitHub..."
 git push origin main
-
-echo "==> Building image locally..."
-docker build -t "$IMAGE" .
-
-echo "==> Pushing image to Docker Hub..."
-docker push "$IMAGE"
-
-echo "==> Deploying on VPS..."
-ssh -i "$SSH_KEY" "$VPS" "
-  cd $REMOTE_DIR
-  git pull
-  docker compose pull backend
-  docker compose up -d backend
-  sleep 3
-  docker logs tehtek_backend --tail 5
-"
-
-echo "==> Done."
+echo "==> GitHub builds and deploys it: https://github.com/benjamin-prince/backend_teh_erp/actions"
+if command -v gh >/dev/null; then
+  sleep 5
+  gh run watch "$(gh run list -b main -L1 --json databaseId -q '.[0].databaseId')" --exit-status
+fi
