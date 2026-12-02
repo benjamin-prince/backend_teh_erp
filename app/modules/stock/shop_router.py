@@ -56,13 +56,17 @@ def _to_shop_out(product: Product, db: Session) -> dict:
 @router.get("/products")
 def list_shop_products(
     category: Optional[str] = Query(None),
+    cat:      Optional[str] = Query(None, description="Same as category (the shop's homepage rows send it)"),
     search:   Optional[str] = Query(None),
+    brand:    Optional[str] = Query(None),
+    condition: Optional[str] = Query(None, description="new, used (grades A/B/C), refurbished, or an exact grade"),
     featured: Optional[bool] = Query(None),
     page:     int = Query(1, ge=1),
     per_page: int = Query(24, ge=1, le=100),
     db: Session = Depends(get_db),
 ):
     """List published products — no auth required."""
+    category = category or cat
     q = (
         db.query(Product)
         .filter(
@@ -75,6 +79,14 @@ def list_shop_products(
         q = q.filter(Product.category == category)
     if featured is True:
         q = q.filter(Product.is_featured == True)  # noqa: E712
+    if brand:
+        q = q.filter(func.lower(Product.brand) == brand.strip().lower())
+    if condition == "used":
+        q = q.filter(Product.condition.in_(["used_a", "used_b", "used_c"]))
+    elif condition == "new":
+        q = q.filter(or_(Product.condition == "new", Product.condition.is_(None)))
+    elif condition:
+        q = q.filter(Product.condition == condition)
     if search:
         words = [w.strip() for w in search.split() if w.strip()]
         if words:
