@@ -371,13 +371,123 @@ def create_finance_expense(
     return record
 
 
+MONTHS_FR = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août",
+             "septembre", "octobre", "novembre", "décembre"]
+DEFAULT_USD_XAF = 600.0  # used only when Devises has no USD rate
+
+
+@router.post("/expenses/rent", status_code=201)
+def add_month_rent(
+    year:  Optional[int] = None,
+    month: Optional[int] = None,
+    db:    Session = Depends(get_db),
+    current_user=Depends(require_permission("finance:expenses")),
+):
+    """Add one pending rent expense per active location that has a rent, for the month
+    (default: this month). A location whose rent is already recorded for that month is skipped."""
+    from app.modules.currencies.models import Currency
+
+    now = datetime.utcnow()
+    year, month = year or now.year, month or now.month
+    if not 1 <= month <= 12:
+        raise HTTPException(422, "month must be 1-12")
+    locations = (
+        db.query(Location)
+        .filter(Location.company_id == current_user.company_id, Location.status == "active", Location.rent_monthly > 0)
+        .order_by(Location.id)
+        .all()
+    )
+    created, skipped = [], []
+    for loc in locations:
+        exists = db.query(FinanceExpense.id).filter(
+            FinanceExpense.company_id == current_user.company_id,
+            FinanceExpense.deleted_at.is_(None),
+            FinanceExpense.category == "rent",
+            FinanceExpense.location_id == loc.id,
+            func.extract("year",  FinanceExpense.date) == year,
+            func.extract("month", FinanceExpense.date) == month,
+        ).first()
+        if exists:
+            skipped.append(loc.name)
+            continue
+        currency = (loc.currency or "XAF").upper()
+        rate, note = 1.0, None
+        if currency != "XAF":
+            cur = db.query(Currency).filter_by(code=currency, is_active=True).first()
+            if cur and cur.rate_to_xaf:
+                rate = float(cur.rate_to_xaf)
+            elif currency == "USD":
+                rate = DEFAULT_USD_XAF
+                note = f"Taux par défaut {DEFAULT_USD_XAF:.0f} XAF/USD (aucun taux USD dans Devises)."
+        amount = float(loc.rent_monthly)
+        record = FinanceExpense(
+            company_id     = current_user.company_id,
+            branch_id      = current_user.branch_id,
+            expense_number = _next_number(db, FinanceExpense, FinanceExpense.company_id, "EXP", current_user.company_id),
+            date           = datetime(year, month, 1),
+            description    = f"Loyer {loc.name} — {MONTHS_FR[month - 1]} {year}",
+            category       = "rent",
+            ref_model      = "location",
+            ref_id         = loc.id,
+            ref_label      = loc.name,
+            location_id    = loc.id,
+            amount         = amount,
+            currency       = currency,
+            exchange_rate  = rate,
+            amount_base    = amount * rate,
+            status         = "pending",
+            notes          = note,
+            created_by     = current_user.id,
+        )
+        db.add(record)
+        db.flush()  # so the next expense number counts this one (autoflush is off)
+        created.append({"location": loc.name, "amount": amount, "currency": currency, "expense_number": record.expense_number})
+    db.commit()
+    return {"year": year, "month": month, "created": created, "skipped": skipped}
+
+
+class ExpenseUpdate(BaseModel):
+    status:           Optional[str] = None   # pending | paid
+    money_account_id: Optional[int] = None
+    payment_method:   Optional[str] = None
+
+
+@router.patch("/expenses/{expense_id}")
+def update_finance_expense(
+    expense_id: int,
+    body: ExpenseUpdate,
+    db:   Session = Depends(get_db),
+    current_user=Depends(require_permission("finance:expenses")),
+):
+    """Mark an expense paid (or back to pending). Paying from an account takes the amount out of it."""
+    rec = db.query(FinanceExpense).filter_by(id=expense_id, company_id=current_user.company_id, deleted_at=None).first()
+    if not rec:
+        raise HTTPException(404, "Expense not found")
+    if body.status and body.status not in ("pending", "paid"):
+        raise HTTPException(422, "status must be pending or paid")
+    if body.payment_method is not None:
+        rec.payment_method = body.payment_method
+    becomes_paid = body.status == "paid" and rec.status != "paid"
+    if body.money_account_id and becomes_paid and not rec.money_account_id:
+        acc = db.query(MoneyAccount).filter_by(id=body.money_account_id, company_id=current_user.company_id).first()
+        if not acc:
+            raise HTTPException(404, "Account not found")
+        acc.current_balance = float(acc.current_balance or 0) - float(rec.amount_base or 0)
+        rec.money_account_id = acc.id
+    if body.status:
+        rec.status = body.status
+    db.commit()
+    db.refresh(rec)
+    return rec
+
+
 @router.delete("/expenses/{expense_id}", status_code=204)
 def delete_finance_expense(
     expense_id: int,
     db: Session = Depends(get_db),
     current_user=Depends(require_permission("finance:expenses")),
 ):
-    rec = db.query(FinanceExpense).filter_by(id=expense_id, company_id=current_user.company_id, is_active=True).first()
+    rec = db.query(FinanceExpense).filter_by(id=expense_id, company_id=current_user.company_id, deleted_at=None).first()
     if not rec:
         raise HTTPException(404, "Expense not found")
     rec.deleted_at = datetime.utcnow()
