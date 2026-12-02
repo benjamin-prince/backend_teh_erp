@@ -1,0 +1,75 @@
+name: Deploy
+
+# Push to main -> build the image on GitHub -> push it to GitHub's registry (ghcr.io, with the
+# built-in token: no extra secrets) -> redeploy on the VPS if a deploy key is configured.
+# The server is logged in to ghcr.io and its compose file (/opt/backend, from tehtek-infra) uses
+# ghcr.io/benjamin-prince/tehtek-backend. Changes that only touch .github/ or Markdown don't deploy.
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['.github/**', '**.md']
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-tehtek-backend
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/benjamin-prince/tehtek-backend
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+      KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the code compiles
+        run: python -m compileall -q app
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64
+          tags: |
+            ${{ env.IMAGE }}:latest
+            ${{ env.IMAGE }}:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Redeploy on VPS
+        if: env.SSH_KEY != ''
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          # The key is restricted on the server: it can only redeploy a named service.
+          ssh -i ~/.ssh/deploy_key ubuntu@35.170.65.61 backend
+
+      - name: Manual redeploy
+        if: env.SSH_KEY == ''
+        run: |
+          {
+            echo "### Image pushed: \`${IMAGE}:latest\`"
+            echo "No VPS_SSH_KEY secret, so redeploy on the server:"
+            echo '```'
+            echo "cd /opt/backend && sudo docker compose pull -q backend && sudo docker compose up -d --no-deps --no-build backend"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
