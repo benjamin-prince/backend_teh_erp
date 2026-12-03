@@ -5,7 +5,7 @@ Covers: income, finance_expenses, locations, money_accounts,
 Register in main.py BEFORE finance_router so /finance/expenses
 is served by this router (finance_expenses table) not the old one.
 """
-from datetime import datetime
+from datetime import date, datetime
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -27,6 +27,26 @@ router = APIRouter(
 )
 
 # ── Number generators ─────────────────────────────────────────────────────────
+
+
+def _in_period(q, col, period: Optional[str], date_from: Optional[date] = None, date_to: Optional[date] = None):
+    """Filter q on col: a custom range (date_from..date_to, both included) wins over period
+    ("today" | "month" | "year"; anything else = all time)."""
+    if date_from or date_to:
+        if date_from:
+            q = q.filter(func.date(col) >= date_from)
+        if date_to:
+            q = q.filter(func.date(col) <= date_to)
+        return q
+    now = datetime.utcnow()
+    if period == "today":
+        return q.filter(func.date(col) == now.date())
+    if period == "month":
+        return q.filter(func.extract("year", col) == now.year, func.extract("month", col) == now.month)
+    if period == "year":
+        return q.filter(func.extract("year", col) == now.year)
+    return q
+
 
 def _next_number(db: Session, model, col, prefix: str, company_id: int) -> str:
     """Generate INC-2026-05-0001 style numbers per company per month."""
@@ -177,6 +197,8 @@ def list_income(
     limit:    int = 100,
     period:   Optional[str] = None,   # "today" | "month" | "year"
     category: Optional[str] = None,
+    date_from: Optional[date] = None,
+    date_to:   Optional[date] = None,
     db:       Session = Depends(get_db),
     current_user=Depends(require_permission("finance:income")),
 ):
@@ -186,17 +208,7 @@ def list_income(
     )
     if category:
         q = q.filter(IncomeRecord.category == category)
-    if period:
-        now = datetime.utcnow()
-        if period == "today":
-            q = q.filter(func.date(IncomeRecord.date) == now.date())
-        elif period == "month":
-            q = q.filter(
-                func.extract("year",  IncomeRecord.date) == now.year,
-                func.extract("month", IncomeRecord.date) == now.month,
-            )
-        elif period == "year":
-            q = q.filter(func.extract("year", IncomeRecord.date) == now.year)
+    q = _in_period(q, IncomeRecord.date, period, date_from, date_to)
     records = q.order_by(IncomeRecord.date.desc()).offset(skip).limit(limit).all()
 
     # Resolve the underlying source type for income tied to an invoice
@@ -302,6 +314,8 @@ def list_finance_expenses(
     limit:    int = 100,
     period:   Optional[str] = None,
     category: Optional[str] = None,
+    date_from: Optional[date] = None,
+    date_to:   Optional[date] = None,
     db:       Session = Depends(get_db),
     current_user=Depends(require_permission("finance:expenses")),
 ):
@@ -311,17 +325,7 @@ def list_finance_expenses(
     )
     if category:
         q = q.filter(FinanceExpense.category == category)
-    if period:
-        now = datetime.utcnow()
-        if period == "today":
-            q = q.filter(func.date(FinanceExpense.date) == now.date())
-        elif period == "month":
-            q = q.filter(
-                func.extract("year",  FinanceExpense.date) == now.year,
-                func.extract("month", FinanceExpense.date) == now.month,
-            )
-        elif period == "year":
-            q = q.filter(func.extract("year", FinanceExpense.date) == now.year)
+    q = _in_period(q, FinanceExpense.date, period, date_from, date_to)
     records = q.order_by(FinanceExpense.date.desc()).offset(skip).limit(limit).all()
     for r in records:
         if r.money_account_id:
@@ -822,22 +826,13 @@ def delete_receivable(
 @router.get("/summary")
 def finance_summary(
     period: str = "month",
+    date_from: Optional[date] = None,
+    date_to:   Optional[date] = None,
     db:     Session = Depends(get_db),
     current_user=Depends(require_permission("finance:summary")),
 ):
-    now = datetime.utcnow()
-
     def _filter_period(q, date_col):
-        if period == "today":
-            return q.filter(func.date(date_col) == now.date())
-        elif period == "month":
-            return q.filter(
-                func.extract("year",  date_col) == now.year,
-                func.extract("month", date_col) == now.month,
-            )
-        elif period == "year":
-            return q.filter(func.extract("year", date_col) == now.year)
-        return q
+        return _in_period(q, date_col, period, date_from, date_to)
 
     cid = current_user.company_id
 
@@ -854,6 +849,16 @@ def finance_summary(
         FinanceExpense.status == "paid",
     )
     total_expenses = float(_filter_period(expense_q, FinanceExpense.date).scalar() or 0)
+
+    def _by_category(model, amount_col, status):
+        q = db.query(model.category, func.coalesce(func.sum(amount_col), 0)).filter(
+            model.company_id == cid, model.deleted_at.is_(None), model.status == status,
+        )
+        rows = _filter_period(q, model.date).group_by(model.category).all()
+        return sorted(({"label": c or "other", "amount": float(a or 0)} for c, a in rows), key=lambda r: -r["amount"])
+
+    income_by_category   = _by_category(IncomeRecord, IncomeRecord.amount_base, "received")
+    expenses_by_category = _by_category(FinanceExpense, FinanceExpense.amount_base, "paid")
 
     total_debt = float(
         db.query(func.coalesce(func.sum(Debt.outstanding), 0))
@@ -879,6 +884,10 @@ def finance_summary(
 
     return {
         "period":                period,
+        "date_from":             date_from.isoformat() if date_from else None,
+        "date_to":               date_to.isoformat() if date_to else None,
+        "income_by_category":    income_by_category,
+        "expenses_by_category":  expenses_by_category,
         "total_income":          total_income,
         "total_expenses":        total_expenses,
         "net_cash":              total_income - total_expenses,
