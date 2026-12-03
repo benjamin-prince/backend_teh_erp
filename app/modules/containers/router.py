@@ -356,6 +356,26 @@ def generate_number(
     return {"container_number": generate_container_number(db, type)}
 
 
+@router.get("/by-shipment/{sid}")
+def containers_for_shipment(
+    sid: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """The container(s) a shipment is loaded in (normally one)."""
+    rows = db.execute(
+        select(Container)
+        .join(ContainerShipment, ContainerShipment.container_id == Container.id)
+        .where(ContainerShipment.shipment_id == sid, Container.company_id == current_user.company_id)
+        .order_by(ContainerShipment.added_at.desc())
+    ).scalars().all()
+    return [
+        {"id": c.id, "container_number": c.container_number, "status": c.status.value if hasattr(c.status, "value") else c.status,
+         "type": c.type.value if hasattr(c.type, "value") else c.type, "arrival_date": c.arrival_date}
+        for c in rows
+    ]
+
+
 @router.get("", response_model=List[ContainerOut])
 def list_containers(
     status: Optional[str] = Query(None),
