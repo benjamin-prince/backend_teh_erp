@@ -446,6 +446,77 @@ def add_month_rent(
     return {"year": year, "month": month, "created": created, "skipped": skipped}
 
 
+class ContainerCostLine(BaseModel):
+    label:    str
+    category: str
+    amount:   float          # XAF
+    paid:     bool = True
+
+
+class ContainerCostsIn(BaseModel):
+    date:  datetime
+    lines: list[ContainerCostLine]
+
+
+@router.post("/expenses/container/{container_id}", status_code=201)
+def record_container_costs(
+    container_id: int,
+    payload: ContainerCostsIn,
+    db:    Session = Depends(get_db),
+    current_user=Depends(require_permission("finance:expenses")),
+):
+    """Record a container's cost sheet as expenses (XAF), dated `date`. Replaces what was
+    recorded for this container before, so it can be run again after the sheet changes."""
+    from app.modules.containers.models import Container
+
+    container = db.query(Container).filter_by(id=container_id, company_id=current_user.company_id).first()
+    if not container:
+        raise HTTPException(404, "Container not found")
+
+    old = db.query(FinanceExpense).filter(
+        FinanceExpense.company_id == current_user.company_id,
+        FinanceExpense.deleted_at.is_(None),
+        FinanceExpense.ref_model == "container",
+        FinanceExpense.ref_id == container_id,
+    ).all()
+    now = datetime.utcnow()
+    for e in old:
+        e.deleted_at = now
+    db.flush()
+
+    created, paid_total, pending_total = 0, 0.0, 0.0
+    for line in payload.lines:
+        amount = round(float(line.amount or 0), 2)
+        if amount <= 0:
+            continue
+        db.add(FinanceExpense(
+            company_id     = current_user.company_id,
+            branch_id      = current_user.branch_id,
+            expense_number = _next_number(db, FinanceExpense, FinanceExpense.company_id, "EXP", current_user.company_id),
+            date           = payload.date,
+            description    = f"{container.container_number} — {line.label}"[:2000],
+            category       = (line.category or "container")[:60],
+            ref_model      = "container",
+            ref_id         = container_id,
+            ref_label      = container.container_number,
+            amount         = amount,
+            currency       = "XAF",
+            exchange_rate  = 1,
+            amount_base    = amount,
+            status         = "paid" if line.paid else "pending",
+            notes          = "From the container's cost sheet.",
+            created_by     = current_user.id,
+        ))
+        db.flush()  # the next expense number counts this one (autoflush is off)
+        created += 1
+        if line.paid:
+            paid_total += amount
+        else:
+            pending_total += amount
+    db.commit()
+    return {"replaced": len(old), "created": created, "paid": paid_total, "pending": pending_total}
+
+
 class ExpenseUpdate(BaseModel):
     status:           Optional[str] = None   # pending | paid
     money_account_id: Optional[int] = None
