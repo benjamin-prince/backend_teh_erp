@@ -490,6 +490,11 @@ def delete_finance_expense(
     rec = db.query(FinanceExpense).filter_by(id=expense_id, company_id=current_user.company_id, deleted_at=None).first()
     if not rec:
         raise HTTPException(404, "Expense not found")
+    # A paid expense took money from its account: put it back.
+    if rec.status == "paid" and rec.money_account_id:
+        acc = db.query(MoneyAccount).filter_by(id=rec.money_account_id, company_id=current_user.company_id).first()
+        if acc:
+            acc.current_balance = float(acc.current_balance or 0) + float(rec.amount_base or 0)
     rec.deleted_at = datetime.utcnow()
     db.commit()
 
