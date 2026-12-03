@@ -139,11 +139,18 @@ logger = logging.getLogger("tehtek")
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     logger.info("TEHTEK ERP startup...")
+    from app.modules.finance.ledger import install as install_ledger
+    install_ledger()
     Base.metadata.create_all(bind=engine)
     # Idempotent column patches (create_all only creates missing tables, not columns).
     from sqlalchemy import text as _sql_text
     with engine.begin() as _conn:
         for _stmt in (
+            # Finance entries posted automatically from a payment carry where they came from.
+            "ALTER TABLE income ADD COLUMN IF NOT EXISTS source VARCHAR(60)",
+            "ALTER TABLE finance_expenses ADD COLUMN IF NOT EXISTS source VARCHAR(60)",
+            "CREATE INDEX IF NOT EXISTS ix_income_source ON income (source)",
+            "CREATE INDEX IF NOT EXISTS ix_finance_expenses_source ON finance_expenses (source)",
             "ALTER TABLE reminders ADD COLUMN IF NOT EXISTS contact_name VARCHAR(200)",
             "ALTER TABLE reminders ADD COLUMN IF NOT EXISTS contact_phone VARCHAR(40)",
             "ALTER TABLE reminders ADD COLUMN IF NOT EXISTS address TEXT",
@@ -200,6 +207,11 @@ async def lifespan(app: FastAPI):
         if company:
             seed_insurance_plans(db, company.id)
         logger.info("Seeds complete.")
+        # Money in = income, money out = expense: post any payment recorded before the hook existed.
+        from app.modules.finance.ledger import backfill
+        posted = backfill(db)
+        if posted:
+            logger.info(f"Finance ledger: posted {posted} earlier payment(s).")
     except Exception as e:
         logger.error(f"Seed error: {e}")
         raise
