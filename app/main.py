@@ -71,6 +71,7 @@ from app.modules.insurance.models import (  # noqa: F401
     InsurancePlan, InsurancePolicy, InsuranceClaim
 )
 from app.modules.finance.extended_models import Location, MoneyAccount, IncomeRecord, FinanceExpense, Receivable, BudgetLine, MoneyTransfer
+from app.modules.store.models import StockTransferRequest  # noqa: F401  (create_all)
 from app.modules.autopark.models import (  # noqa: F401
     Vehicle, FuelLog, VehicleMaintenance, VehicleDocument, VehicleAssignment
 )
