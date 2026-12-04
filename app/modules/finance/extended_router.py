@@ -224,6 +224,7 @@ def list_income(
     category: Optional[str] = None,
     date_from: Optional[date] = None,
     date_to:   Optional[date] = None,
+    money_account_id: Optional[int] = None,
     db:       Session = Depends(get_db),
     current_user=Depends(require_permission("finance:income")),
 ):
@@ -234,6 +235,8 @@ def list_income(
     if category:
         q = q.filter(IncomeRecord.category == category)
     q = _in_period(q, IncomeRecord.date, period, date_from, date_to)
+    if money_account_id:
+        q = q.filter(IncomeRecord.money_account_id == money_account_id)
     records = q.order_by(IncomeRecord.date.desc()).offset(skip).limit(limit).all()
 
     # Resolve the underlying source type for income tied to an invoice
@@ -344,6 +347,7 @@ def list_finance_expenses(
     category: Optional[str] = None,
     date_from: Optional[date] = None,
     date_to:   Optional[date] = None,
+    money_account_id: Optional[int] = None,
     db:       Session = Depends(get_db),
     current_user=Depends(require_permission("finance:expenses")),
 ):
@@ -354,6 +358,8 @@ def list_finance_expenses(
     if category:
         q = q.filter(FinanceExpense.category == category)
     q = _in_period(q, FinanceExpense.date, period, date_from, date_to)
+    if money_account_id:
+        q = q.filter(FinanceExpense.money_account_id == money_account_id)
     records = q.order_by(FinanceExpense.date.desc()).offset(skip).limit(limit).all()
     for r in records:
         if r.money_account_id:
