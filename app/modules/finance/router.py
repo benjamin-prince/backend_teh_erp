@@ -572,6 +572,8 @@ class DebtCreate(BaseModel):
     stress:              Optional[str]   = None      # calm | worry | high
     worst_case:          Optional[str]   = None      # what happens if not paid on time
     notes:               Optional[str]   = None
+    # New money borrowed now: the account or safebox it went into. Not income (it is owed).
+    received_into_account_id: Optional[int] = None
 
 
 class DebtUpdate(BaseModel):
@@ -668,6 +670,16 @@ def create_debt(
         notes=body.notes,
         created_by=current_user.id,
     )
+    if body.received_into_account_id:
+        from app.modules.finance.extended_models import MoneyAccount
+        from app.modules.finance.ledger import _rate, account_amount, move_balance
+        acc = db.query(MoneyAccount).filter_by(
+            id=body.received_into_account_id, company_id=current_user.company_id, is_active=True).first()
+        if not acc:
+            raise HTTPException(404, "Account not found")
+        base = float(body.principal) * _rate(db, body.currency)
+        move_balance(db, acc.id, account_amount(db, acc.id, body.principal, body.currency, base))
+        d.notes = ((d.notes + "\n") if d.notes else "") + f"Reçu dans : {acc.name} ({datetime.utcnow():%d/%m/%Y})"
     db.add(d)
     db.commit()
     db.refresh(d)
