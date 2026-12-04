@@ -248,6 +248,90 @@ def list_sales(limit: int = 50, db: Session = Depends(get_db),
     return out
 
 
+def _sale_detail(db: Session, o: Order) -> dict:
+    from app.modules.users.models import User
+    inc = db.query(IncomeRecord).filter(IncomeRecord.source == f"store_sale:{o.id}").first()
+    acc = db.get(MoneyAccount, inc.money_account_id) if inc and inc.money_account_id else None
+    cust = db.get(Customer, o.customer_id)
+    who = db.get(User, o.created_by) if o.created_by else None
+    items = db.query(OrderItem).filter_by(order_id=o.id).order_by(OrderItem.id).all()
+    return {
+        "id": o.id, "order_number": o.order_number, "date": o.created_at, "currency": o.currency,
+        "subtotal": float(o.subtotal or 0), "discount": float(o.discount_amount or 0), "total": float(o.total or 0),
+        "customer": None if not cust else {
+            "id": cust.id, "full_name": cust.full_name, "phone": cust.phone, "email": cust.email,
+            "nui": cust.nui, "bp": cust.bp, "address": cust.address, "city": cust.city,
+            "walk_in": cust.first_name == WALK_IN,
+        },
+        "items": [{"id": i.id, "product_id": i.product_id, "description": i.description, "quantity": i.quantity,
+                   "unit_price": float(i.unit_price), "line_total": float(i.line_total), "serials": i.serials} for i in items],
+        "payment_method": inc.payment_method if inc else None, "account": acc.name if acc else None,
+        "receipt_url": inc.receipt_url if inc else None, "income_number": inc.income_number if inc else None,
+        "sold_by": (f"{who.first_name or ''} {who.last_name or ''}".strip() if who else None),
+        "notes": o.notes,
+    }
+
+
+def _direct_sale(db: Session, company_id: int, order_id: int) -> Order:
+    o = db.query(Order).filter(Order.id == order_id, Order.company_id == company_id,
+                               Order.order_type == DIRECT, Order.deleted_at.is_(None)).first()
+    if not o:
+        raise HTTPException(404, "Sale not found")
+    return o
+
+
+@router.get("/sales/{order_id}")
+def get_sale(order_id: int, db: Session = Depends(get_db), current_user=Depends(require_permission("orders:read"))):
+    return _sale_detail(db, _direct_sale(db, current_user.company_id, order_id))
+
+
+class ItemFix(BaseModel):
+    id: int
+    description: Optional[str] = None
+    serials: Optional[str] = None
+
+
+class SaleFix(BaseModel):
+    customer_id: Optional[int] = None
+    items: List[ItemFix] = []
+
+
+@router.patch("/sales/{order_id}")
+def correct_sale(order_id: int, body: SaleFix, db: Session = Depends(get_db),
+                 current_user=Depends(require_permission("orders:update"))):
+    """Fix what was typed (customer, product names, serial numbers). Amounts and quantities stay:
+    the money is already in the account and the stock already out."""
+    o = _direct_sale(db, current_user.company_id, order_id)
+    changes = []
+    inc = db.query(IncomeRecord).filter(IncomeRecord.source == f"store_sale:{o.id}").first()
+    if body.customer_id and body.customer_id != o.customer_id:
+        c = db.query(Customer).filter_by(id=body.customer_id, company_id=current_user.company_id).first()
+        if not c:
+            raise HTTPException(404, "Customer not found")
+        old = db.get(Customer, o.customer_id)
+        changes.append(f"client {old.full_name if old else '?'} → {c.full_name}")
+        o.customer_id = c.id
+        if inc:
+            inc.customer_id = c.id
+            inc.description = f"Vente magasin {o.order_number} — {c.full_name}"
+    for fix in body.items:
+        it = db.query(OrderItem).filter_by(id=fix.id, order_id=o.id).first()
+        if not it:
+            raise HTTPException(404, f"Line {fix.id} not found")
+        if fix.description is not None and fix.description.strip() and fix.description.strip() != it.description:
+            changes.append(f"« {it.description} » → « {fix.description.strip()} »")
+            it.description = fix.description.strip()
+        if fix.serials is not None and (fix.serials.strip() or None) != it.serials:
+            changes.append(f"N° série {it.description}")
+            it.serials = fix.serials.strip() or None
+    if changes:
+        who = f"{getattr(current_user, 'first_name', '') or ''}".strip() or f"user {current_user.id}"
+        o.notes = ((o.notes or "") + f"\nCorrigé le {datetime.utcnow():%d/%m/%Y %H:%M} par {who} : " + "; ".join(changes)).strip()
+        o.updated_at = datetime.utcnow()
+        db.commit()
+    return _sale_detail(db, o)
+
+
 # ── Online store (tehtek.com) ────────────────────────────────────────────────
 
 ONLINE_STATUSES = ["pending", "confirmed", "processing", "shipped", "delivered", "cancelled"]
