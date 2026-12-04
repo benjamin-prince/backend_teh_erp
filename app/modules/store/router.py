@@ -22,6 +22,7 @@ from app.modules.orders.models import Order, OrderItem
 from app.modules.stock.models import Product, StockItem, StockMovement
 from app.modules.stock.service import get_or_create_stock_item, update_stock_status
 from app.modules.stock.shop_order_models import ShopOrder
+from app.modules.store.models import StockTransferRequest
 
 router = APIRouter(prefix="/api/v1/store", tags=["Store"])
 
@@ -121,21 +122,116 @@ def move_stock(body: MoveIn, db: Session = Depends(get_db), current_user=Depends
                                  Product.deleted_at.is_(None)).first()
     if not p:
         raise HTTPException(404, "Product not found")
-    src = get_or_create_stock_item(db, p, cid, body.from_location_id)
-    if (src.quantity or 0) < body.quantity:
-        raise HTTPException(422, f"Only {src.quantity or 0} {p.name} at {_loc_name(db, body.from_location_id)}.")
-    dst = get_or_create_stock_item(db, p, cid, body.to_location_id)
-    a, b = _loc_name(db, body.from_location_id), _loc_name(db, body.to_location_id)
-    why = f"Transfert {a} → {b}" + (f" — {body.note.strip()}" if body.note and body.note.strip() else "")
-    src.quantity -= body.quantity
-    dst.quantity = (dst.quantity or 0) + body.quantity
+    a, b = _do_move(db, cid, p, body.quantity, body.from_location_id, body.to_location_id, body.note, current_user.id)
+    db.commit()
+    return {"from": a, "to": b, "quantity": body.quantity, "product": p.name}
+
+
+def _do_move(db, cid, p, qty, from_id, to_id, note, user_id):
+    src = get_or_create_stock_item(db, p, cid, from_id)
+    if (src.quantity or 0) < qty:
+        raise HTTPException(422, f"Only {src.quantity or 0} {p.name} at {_loc_name(db, from_id)}.")
+    dst = get_or_create_stock_item(db, p, cid, to_id)
+    a, b = _loc_name(db, from_id), _loc_name(db, to_id)
+    why = f"Transfert {a} → {b}" + (f" — {note.strip()}" if note and note.strip() else "")
+    src.quantity -= qty
+    dst.quantity = (dst.quantity or 0) + qty
     for it in (src, dst):
         it.min_quantity = p.reorder_level or 5
         update_stock_status(it)
-    db.add(StockMovement(stock_item_id=src.id, movement_type="out", quantity=body.quantity, reason=why, created_by=current_user.id))
-    db.add(StockMovement(stock_item_id=dst.id, movement_type="in", quantity=body.quantity, reason=why, created_by=current_user.id))
+    db.add(StockMovement(stock_item_id=src.id, movement_type="out", quantity=qty, reason=why, created_by=user_id))
+    db.add(StockMovement(stock_item_id=dst.id, movement_type="in", quantity=qty, reason=why, created_by=user_id))
+    return a, b
+
+
+# ── Transfer requests: a location asks another for stock ─────────────────────
+
+class TransferAsk(BaseModel):
+    product_id: int
+    quantity: int
+    from_location_id: Optional[int] = None
+    to_location_id: int
+    note: Optional[str] = None
+
+
+def _user_name(db, uid):
+    from app.modules.users.models import User
+    u = db.get(User, uid) if uid else None
+    return f"{u.first_name or ''} {u.last_name or ''}".strip() if u else None
+
+
+def _req_out(db, r: StockTransferRequest) -> dict:
+    p = db.get(Product, r.product_id)
+    return {
+        "id": r.id, "product_id": r.product_id, "product": p.name if p else f"#{r.product_id}", "quantity": r.quantity,
+        "from_location_id": r.from_location_id, "from": _loc_name(db, r.from_location_id),
+        "to_location_id": r.to_location_id, "to": _loc_name(db, r.to_location_id),
+        "status": r.status, "note": r.note, "answer": r.answer,
+        "requested_by": _user_name(db, r.requested_by), "answered_by": _user_name(db, r.answered_by),
+        "created_at": r.created_at, "answered_at": r.answered_at,
+    }
+
+
+@router.post("/transfer-requests", status_code=201)
+def ask_transfer(body: TransferAsk, db: Session = Depends(get_db), current_user=Depends(require_permission("stock:read"))):
+    cid = current_user.company_id
+    if body.quantity <= 0:
+        raise HTTPException(422, "Quantity must be more than 0.")
+    if body.from_location_id == body.to_location_id:
+        raise HTTPException(422, "Choose two different places.")
+    p = db.query(Product).filter(Product.id == body.product_id, Product.company_id == cid, Product.deleted_at.is_(None)).first()
+    if not p:
+        raise HTTPException(404, "Product not found")
+    r = StockTransferRequest(company_id=cid, product_id=p.id, quantity=body.quantity, from_location_id=body.from_location_id,
+                             to_location_id=body.to_location_id, note=(body.note or "").strip() or None,
+                             requested_by=current_user.id, status="pending")
+    db.add(r)
     db.commit()
-    return {"from": a, "to": b, "quantity": body.quantity, "product": p.name}
+    db.refresh(r)
+    return _req_out(db, r)
+
+
+@router.get("/transfer-requests")
+def list_transfer_requests(status: Optional[str] = None, limit: int = 50, db: Session = Depends(get_db),
+                           current_user=Depends(require_permission("stock:read"))):
+    q = db.query(StockTransferRequest).filter(StockTransferRequest.company_id == current_user.company_id)
+    if status:
+        q = q.filter(StockTransferRequest.status == status)
+    return [_req_out(db, r) for r in q.order_by(StockTransferRequest.id.desc()).limit(min(limit, 200)).all()]
+
+
+def _pending(db, cid, rid) -> StockTransferRequest:
+    r = db.query(StockTransferRequest).filter_by(id=rid, company_id=cid).first()
+    if not r:
+        raise HTTPException(404, "Request not found")
+    if r.status != "pending":
+        raise HTTPException(422, f"This request is already {r.status}.")
+    return r
+
+
+@router.post("/transfer-requests/{rid}/send")
+def send_transfer(rid: int, db: Session = Depends(get_db), current_user=Depends(require_permission("stock:receive"))):
+    """The location that has the stock sends it: the stock moves now."""
+    cid = current_user.company_id
+    r = _pending(db, cid, rid)
+    p = db.get(Product, r.product_id)
+    _do_move(db, cid, p, r.quantity, r.from_location_id, r.to_location_id, f"demande #{r.id}", current_user.id)
+    r.status, r.answered_by, r.answered_at = "sent", current_user.id, datetime.utcnow()
+    db.commit()
+    return _req_out(db, r)
+
+
+class Refusal(BaseModel):
+    reason: Optional[str] = None
+
+
+@router.post("/transfer-requests/{rid}/refuse")
+def refuse_transfer(rid: int, body: Refusal, db: Session = Depends(get_db), current_user=Depends(require_permission("stock:read"))):
+    r = _pending(db, current_user.company_id, rid)
+    r.status = "cancelled" if r.requested_by == current_user.id and not (body.reason or "").strip() else "refused"
+    r.answer, r.answered_by, r.answered_at = (body.reason or "").strip() or None, current_user.id, datetime.utcnow()
+    db.commit()
+    return _req_out(db, r)
 
 
 @router.post("/sales", status_code=201)
