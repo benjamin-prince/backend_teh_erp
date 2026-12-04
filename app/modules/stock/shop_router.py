@@ -15,6 +15,7 @@ from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
+from app.modules.finance.extended_models import Location
 from app.modules.stock.models import Product, ProductCategory, StockItem
 
 router = APIRouter(prefix="/api/v1/shop", tags=["shop-public"])
@@ -29,6 +30,16 @@ def _to_shop_out(product: Product, db: Session) -> dict:
         .scalar()
     )
     available = max(int(stock_row or 0), 0)
+
+    # Where it is: quantity ready at each shop (Best Buy style "available at …")
+    rows = (
+        db.query(Location.name, Location.city, func.sum(StockItem.quantity - StockItem.reserved_qty))
+        .join(Location, Location.id == StockItem.location_id)
+        .filter(StockItem.product_id == product.id)
+        .group_by(Location.id, Location.name, Location.city)
+        .all()
+    )
+    locations = [{"name": n, "city": c, "qty": int(q)} for n, c, q in rows if q and int(q) > 0]
 
     return {
         "id": product.id,
@@ -50,6 +61,8 @@ def _to_shop_out(product: Product, db: Session) -> dict:
         "image_urls": product.image_urls or [],
         "is_featured": bool(product.is_featured),
         "stock_available": available,
+        "locations": locations,
+        "unit": product.unit,
     }
 
 
@@ -61,6 +74,9 @@ def list_shop_products(
     brand:    Optional[str] = Query(None),
     condition: Optional[str] = Query(None, description="new, used (grades A/B/C), refurbished, or an exact grade"),
     featured: Optional[bool] = Query(None),
+    in_stock: Optional[bool] = Query(None, description="Only products with stock"),
+    sort:     Optional[str] = Query(None, description="new | price_asc | price_desc"),
+    exclude:  Optional[int] = Query(None, description="Leave this product out (related products)"),
     page:     int = Query(1, ge=1),
     per_page: int = Query(24, ge=1, le=100),
     db: Session = Depends(get_db),
@@ -81,6 +97,15 @@ def list_shop_products(
         q = q.filter(Product.is_featured == True)  # noqa: E712
     if brand:
         q = q.filter(func.lower(Product.brand) == brand.strip().lower())
+    if exclude:
+        q = q.filter(Product.id != exclude)
+    if in_stock:
+        have = (
+            db.query(StockItem.product_id)
+            .group_by(StockItem.product_id)
+            .having(func.sum(StockItem.quantity - StockItem.reserved_qty) > 0)
+        )
+        q = q.filter(Product.id.in_(have))
     if condition == "used":
         q = q.filter(Product.condition.in_(["used_a", "used_b", "used_c"]))
     elif condition == "new":
@@ -111,8 +136,13 @@ def list_shop_products(
                 q = q.filter(or_(*[_word_match(w) for w in words]))
 
     total = q.count()
+    order = {
+        "price_asc":  [Product.sell_price.asc(), Product.id.desc()],
+        "price_desc": [Product.sell_price.desc(), Product.id.desc()],
+        "new":        [Product.id.desc()],
+    }.get(sort or "", [Product.is_featured.desc(), Product.id.desc()])
     products = (
-        q.order_by(Product.is_featured.desc(), Product.id.desc())
+        q.order_by(*order)
         .offset((page - 1) * per_page)
         .limit(per_page)
         .all()
@@ -143,6 +173,25 @@ def get_shop_product(product_id: int, db: Session = Depends(get_db)):
     if not product:
         raise HTTPException(404, "Product not found")
     return _to_shop_out(product, db)
+
+
+@router.get("/brands")
+def list_shop_brands(db: Session = Depends(get_db)):
+    """Brands that have published products, with a count."""
+    rows = (
+        db.query(Product.brand, func.count(Product.id))
+        .filter(
+            Product.is_published == True,  # noqa: E712
+            Product.is_active == True,
+            Product.deleted_at.is_(None),
+            Product.brand.isnot(None),
+            Product.brand != "",
+        )
+        .group_by(Product.brand)
+        .order_by(func.count(Product.id).desc())
+        .all()
+    )
+    return [{"brand": b, "count": n} for b, n in rows]
 
 
 @router.get("/categories")

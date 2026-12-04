@@ -5,6 +5,7 @@ Supported methods:
   fapshi  — Fapshi hosted page (card, Orange Money, MTN MoMo)
   paypal  — PayPal JS SDK capture
   cod     — Cash on Delivery (verified ERP customers only)
+  pickup  — pay at the counter when collecting in one of our shops
 
 Endpoints:
   POST /api/v1/shop/checkout                — create order + initiate payment
@@ -28,6 +29,7 @@ from app.core.database import get_db
 from app.modules.companies.controller import next_sequence
 from app.core.enums import SequenceType
 from app.modules.customers.models import Customer
+from app.modules.stock.models import Product
 from app.modules.stock.shop_order_models import ShopOrder
 
 logger = logging.getLogger(__name__)
@@ -70,7 +72,8 @@ class CheckoutRequest(BaseModel):
     delivery_address: Optional[str] = None
     delivery_notes:   Optional[str] = None
     items:            List[CheckoutItem]
-    payment_method:   str   # fapshi | paypal | cod
+    payment_method:   str   # fapshi | paypal | cod | pickup
+    pickup_location:  Optional[str] = None   # shop name, when collecting in store
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -150,8 +153,12 @@ async def create_checkout(body: CheckoutRequest, db: Session = Depends(get_db)):
       - cod    : returns {order_ref}             — if customer is eligible
     """
     method = body.payment_method.lower()
-    if method not in ("fapshi", "paypal", "cod"):
-        raise HTTPException(400, "payment_method must be fapshi | paypal | cod")
+    if method not in ("fapshi", "paypal", "cod", "pickup"):
+        raise HTTPException(400, "payment_method must be fapshi | paypal | cod | pickup")
+    if method == "pickup" and not (body.pickup_location or "").strip():
+        raise HTTPException(400, "Choisissez la boutique où vous retirez la commande.")
+    if not body.items:
+        raise HTTPException(400, "Le panier est vide")
 
     # ── COD eligibility ──────────────────────────────────────────────────
     cod_customer_id = None
@@ -174,22 +181,29 @@ async def create_checkout(body: CheckoutRequest, db: Session = Depends(get_db)):
             )
         cod_customer_id = customer.id
 
-    # ── Build order ──────────────────────────────────────────────────────
-    subtotal = sum(i.qty * i.unit_price for i in body.items)
+    # ── Build order: prices come from the catalogue, never from the browser ──
+    items_snapshot = []
+    for i in body.items:
+        if i.qty < 1 or i.qty > 100:
+            raise HTTPException(400, "Quantité invalide")
+        p = db.query(Product).filter(
+            Product.id == i.id, Product.is_published == True,  # noqa: E712
+            Product.is_active == True, Product.deleted_at.is_(None),  # noqa: E712
+        ).first()
+        if not p or p.sell_price is None or float(p.sell_price) <= 0:
+            raise HTTPException(400, f"« {i.name} » n'est plus disponible à la vente.")
+        price = float(p.sell_price)
+        items_snapshot.append({
+            "id":         p.id,
+            "sku":        p.sku or "",
+            "name":       p.name_fr or p.name,
+            "qty":        i.qty,
+            "unit_price": price,
+            "line_total": round(i.qty * price, 2),
+        })
+    subtotal = sum(x["line_total"] for x in items_snapshot)
     if subtotal <= 0:
         raise HTTPException(400, "Le panier est vide ou le total est invalide")
-
-    items_snapshot = [
-        {
-            "id":         i.id,
-            "sku":        i.sku,
-            "name":       i.name,
-            "qty":        i.qty,
-            "unit_price": i.unit_price,
-            "line_total": round(i.qty * i.unit_price, 2),
-        }
-        for i in body.items
-    ]
 
     order_ref = next_sequence(db, SequenceType.shop_order_number)
 
@@ -199,7 +213,8 @@ async def create_checkout(body: CheckoutRequest, db: Session = Depends(get_db)):
         customer_phone   = body.customer_phone,
         customer_email   = body.customer_email,
         customer_city    = body.customer_city,
-        delivery_address = body.delivery_address,
+        delivery_address = (f"Retrait en boutique : {body.pickup_location.strip()}" if method == "pickup"
+                            else body.delivery_address),
         delivery_notes   = body.delivery_notes,
         items_json       = json.dumps(items_snapshot, ensure_ascii=False),
         subtotal         = round(subtotal, 2),
@@ -243,13 +258,25 @@ async def create_checkout(body: CheckoutRequest, db: Session = Depends(get_db)):
         usd_amount = round(subtotal / XAF_TO_USD, 2)
         response["usd_amount"] = usd_amount
 
-    # ── COD: immediately confirm ──────────────────────────────────────────
-    elif method == "cod":
+    # ── COD / pay at pickup: confirm now, cash collected later ──────────────
+    elif method in ("cod", "pickup"):
         order.payment_status = "cod_pending"
         order.status         = "confirmed"
 
     db.commit()
     return response
+
+
+@router.get("/payment-methods")
+def payment_methods():
+    """Which payment methods work on this server, so the shop only offers those."""
+    return {
+        "fapshi": bool(FAPSHI_API_USER and FAPSHI_API_KEY),
+        "paypal": bool(PAYPAL_CLIENT_ID and PAYPAL_SECRET),
+        "paypal_client_id": PAYPAL_CLIENT_ID or None,
+        "cod": True,      # verified customers only, checked at checkout
+        "pickup": True,
+    }
 
 
 @router.get("/orders/{order_ref}")
@@ -266,6 +293,7 @@ def get_order_status(order_ref: str, db: Session = Depends(get_db)):
         "subtotal":       float(order.subtotal),
         "customer_name":  order.customer_name,
         "customer_city":  order.customer_city,
+        "delivery_address": order.delivery_address,
         "items":          json.loads(order.items_json),
         "created_at":     order.created_at.isoformat(),
     }
