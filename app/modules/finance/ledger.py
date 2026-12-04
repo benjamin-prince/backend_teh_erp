@@ -258,7 +258,7 @@ def _post_shop_order(db, nums, o):
     cid = _shop_company(db)
     if not cid:
         return
-    cod = o.payment_method == "cod"
+    cod = o.payment_method in ("cod", "pickup")
     _income(db, nums, source=f"shop_order:{o.id}", company_id=cid, when=o.updated_at or o.created_at,
             amount=o.subtotal, currency="XAF", method="cash" if cod else o.payment_method, user_id=None,
             description=f"Boutique en ligne {o.order_ref} — {o.customer_name}{' (paiement à la livraison)' if cod else ''}",
@@ -266,7 +266,7 @@ def _post_shop_order(db, nums, o):
 
 
 def _shop_paid(o) -> bool:
-    return o.payment_status == "paid" or (o.payment_method == "cod" and o.status == "delivered")
+    return o.payment_status == "paid" or (o.payment_method in ("cod", "pickup") and o.status == "delivered")
 
 
 def _kinds():
