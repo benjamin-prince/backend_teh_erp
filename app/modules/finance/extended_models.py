@@ -93,6 +93,7 @@ class FinanceExpense(Base):
     location_id      = Column(Integer, ForeignKey("locations.id"), nullable=True)
     source           = Column(String(60), nullable=True, index=True)   # "expense:7" when posted by finance/ledger.py
     stress           = Column(String(10), nullable=True)   # calm | worry | high, set by the user only
+    worst_case       = Column(Text, nullable=True)         # what happens if it is not paid on time
     amount           = Column(Numeric(16,2), nullable=False)
     currency         = Column(String(10), nullable=False, default="XAF")
     exchange_rate    = Column(Numeric(12,6), nullable=False, default=1)

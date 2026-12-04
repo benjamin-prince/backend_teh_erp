@@ -191,10 +191,11 @@ class Debt(Base):
 
     repayment_frequency = Column(String(50),  nullable=False, default="monthly")
     start_date          = Column(DateTime,    nullable=False)
-    deadline_date       = Column(DateTime,    nullable=False)
+    deadline_date       = Column(DateTime,    nullable=True)    # None: no fixed date to be paid
     end_date            = Column(DateTime,    nullable=True)
     next_due_date       = Column(DateTime,    nullable=True)
     stress              = Column(String(10),  nullable=True)   # calm | worry | high: how much it weighs on me
+    worst_case          = Column(Text,        nullable=True)   # what happens if it is not paid on time
     last_payment_date   = Column(DateTime,    nullable=True)
 
     status     = Column(String(50), nullable=False, default="active")

@@ -1117,6 +1117,7 @@ def list_obligations(
             "installment": float(d.installment_amount or 0) or None,
             "due": due.date().isoformat() if due else None,
             "stress": d.stress or "worry",
+            "worst_case": d.worst_case,
         })
         # What falls due on that date: the instalment, or all of it.
         inst = _to_xaf(db, d.installment_amount, d.currency) if d.installment_amount else 0
@@ -1134,6 +1135,7 @@ def list_obligations(
             "due": e.date.date().isoformat() if e.date else None,
             "due_amount": float(e.amount_base or 0),
             "stress": e.stress or "worry",
+            "worst_case": e.worst_case,
         })
     for it in items:
         if not it["due"]:
@@ -1160,7 +1162,8 @@ def list_obligations(
 
 
 class StressIn(BaseModel):
-    stress: str
+    stress:     Optional[str] = None
+    worst_case: Optional[str] = None
 
 
 @router.patch("/expenses/{expense_id}/stress")
@@ -1170,15 +1173,20 @@ def set_expense_stress(
     db: Session = Depends(get_db),
     current_user=Depends(require_permission("finance:expenses")),
 ):
-    """How much an unpaid bill weighs on me: only the user decides (calm | worry | high)."""
-    if body.stress not in ("calm", "worry", "high"):
+    """How much an unpaid bill weighs on me (only the user decides: calm | worry | high), and
+    the worst case if it is not paid on time."""
+    if body.stress is not None and body.stress not in ("calm", "worry", "high"):
         raise HTTPException(422, "stress must be calm, worry or high")
     e = db.query(FinanceExpense).filter_by(id=expense_id, company_id=current_user.company_id, deleted_at=None).first()
     if not e:
         raise HTTPException(404, "Expense not found")
-    e.stress = body.stress
+    fields = body.model_dump(exclude_unset=True)
+    if "stress" in fields and body.stress:
+        e.stress = body.stress
+    if "worst_case" in fields:
+        e.worst_case = (body.worst_case or "").strip() or None
     db.commit()
-    return {"id": e.id, "stress": e.stress}
+    return {"id": e.id, "stress": e.stress, "worst_case": e.worst_case}
 
 
 @router.post("/expenses/{expense_id}/pay")
