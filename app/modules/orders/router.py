@@ -160,6 +160,8 @@ def list_orders(
     )
     if status:
         q = q.filter(Order.status == status)
+    # Counter sales live in Store (paid on the spot, no invoice): not in the orders to follow up.
+    q = q.filter(Order.order_type != "direct_sale")
     orders = q.offset(skip).limit(limit).all()
     # Attach payment info (from linked invoices) so the UI can show a money recap
     # and drop delivered + fully-paid orders out of the active list.
