@@ -194,6 +194,7 @@ class Debt(Base):
     deadline_date       = Column(DateTime,    nullable=False)
     end_date            = Column(DateTime,    nullable=True)
     next_due_date       = Column(DateTime,    nullable=True)
+    stress              = Column(String(10),  nullable=True)   # calm | worry | high: how much it weighs on me
     last_payment_date   = Column(DateTime,    nullable=True)
 
     status     = Column(String(50), nullable=False, default="active")

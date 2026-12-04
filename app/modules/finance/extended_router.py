@@ -246,6 +246,9 @@ def create_income(
     current_user=Depends(require_permission("finance:income")),
 ):
     number     = _next_number(db, IncomeRecord, IncomeRecord.company_id, "INC", current_user.company_id)
+    if body.currency.upper() != "XAF" and body.exchange_rate == 1:
+        from app.modules.finance.ledger import _rate
+        body.exchange_rate = _rate(db, body.currency)
     amount_base = body.amount * body.exchange_rate
     record = IncomeRecord(
         company_id    = current_user.company_id,
@@ -343,6 +346,9 @@ def create_finance_expense(
     current_user=Depends(require_permission("finance:expenses")),
 ):
     number      = _next_number(db, FinanceExpense, FinanceExpense.company_id, "EXP", current_user.company_id)
+    if body.currency.upper() != "XAF" and body.exchange_rate == 1:
+        from app.modules.finance.ledger import _rate
+        body.exchange_rate = _rate(db, body.currency)
     amount_base = body.amount * body.exchange_rate
     record = FinanceExpense(
         company_id    = current_user.company_id,
@@ -589,77 +595,15 @@ def delete_location(
 # DEBT
 # ══════════════════════════════════════════════════════════════════════════════
 
-@router.get("/debt")
-def list_debts(
-    status: Optional[str] = None,
-    skip:   int = 0,
-    limit:  int = 100,
-    db:     Session = Depends(get_db),
-    current_user=Depends(require_permission("finance:debt")),
-):
-    q = db.query(Debt).filter_by(company_id=current_user.company_id)
-    if status:
-        q = q.filter(Debt.status == status)
-    return q.order_by(Debt.created_at.desc()).offset(skip).limit(limit).all()
-
-
-@router.post("/debt", status_code=201)
-def create_debt(
-    body: DebtCreate,
-    db:   Session = Depends(get_db),
-    current_user=Depends(require_permission("finance:debt")),
-):
-    number      = _next_number(db, Debt, Debt.company_id, "DBT", current_user.company_id)
-    outstanding = body.outstanding if body.outstanding is not None else body.principal
-    record = Debt(
-        company_id    = current_user.company_id,
-        debt_number   = number,
-        creditor_name = body.creditor_name,
-        creditor_type = body.creditor_type,
-        purpose       = body.purpose,
-        ref_model     = body.ref_model,
-        ref_id        = body.ref_id,
-        ref_label     = body.ref_label,
-        principal     = body.principal,
-        outstanding   = outstanding,
-        monthly_payment = body.monthly_payment,
-        interest_rate = body.interest_rate,
-        start_date    = _parse_date(body.start_date) or datetime.utcnow(),
-        end_date      = _parse_date(body.end_date),
-        next_due_date = _parse_date(body.next_due_date),
-        currency      = body.currency,
-        exchange_rate = body.exchange_rate,
-        amount_base   = body.principal * body.exchange_rate,
-        notes         = body.notes,
-    )
-    db.add(record)
-    db.commit()
-    db.refresh(record)
-    return record
-
-
-@router.patch("/debt/{debt_id}")
-def update_debt(
-    debt_id: int,
-    body:    DebtUpdate,
-    db:      Session = Depends(get_db),
-    current_user=Depends(require_permission("finance:debt")),
-):
-    d = db.query(Debt).filter_by(id=debt_id, company_id=current_user.company_id).first()
-    if not d:
-        raise HTTPException(404, "Debt not found")
-    if body.status:
-        d.status = body.status
-    if body.outstanding is not None:
-        d.outstanding = body.outstanding
-    if body.next_due_date:
-        d.next_due_date = _parse_date(body.next_due_date)
-    if body.notes is not None:
-        d.notes = body.notes
-    d.updated_at = datetime.utcnow()
-    db.commit()
-    db.refresh(d)
-    return d
+def _next_period(d: datetime, frequency: Optional[str]) -> datetime:
+    from datetime import timedelta
+    if frequency == "weekly":
+        return d + timedelta(days=7)
+    months = {"quarterly": 3, "yearly": 12, "annual": 12}.get(frequency or "", 1)
+    m = d.month - 1 + months
+    y, m = d.year + m // 12, m % 12 + 1
+    import calendar
+    return d.replace(year=y, month=m, day=min(d.day, calendar.monthrange(y, m)[1]))
 
 
 @router.post("/debt/{debt_id}/payment", status_code=201)
@@ -686,10 +630,15 @@ def record_debt_payment(
     # Update outstanding
     new_outstanding = max(0, float(d.outstanding) - body.amount)
     d.outstanding         = new_outstanding
+    d.total_paid          = float(d.total_paid or 0) + body.amount
     d.last_payment_date   = datetime.utcnow()
-    d.last_payment_amount = body.amount
     if new_outstanding <= 0:
         d.status = "paid_off"
+    elif d.next_due_date and (d.installment_amount or d.debt_type == "recurring"):
+        # An instalment was paid: the next one falls due a period later.
+        d.next_due_date = _next_period(d.next_due_date, d.repayment_frequency)
+        if d.status == "overdue":
+            d.status = "active"
     d.updated_at = datetime.utcnow()
     # Debit account
     acc = db.query(MoneyAccount).filter_by(id=body.money_account_id, company_id=current_user.company_id).first()
@@ -698,19 +647,6 @@ def record_debt_payment(
     db.commit()
     db.refresh(d)
     return d
-
-
-@router.delete("/debt/{debt_id}", status_code=204)
-def delete_debt(
-    debt_id: int,
-    db: Session = Depends(get_db),
-    current_user=Depends(require_permission("finance:debt")),
-):
-    d = db.query(Debt).filter_by(id=debt_id, company_id=current_user.company_id).first()
-    if not d:
-        raise HTTPException(404, "Debt not found")
-    db.delete(d)
-    db.commit()
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1143,3 +1079,114 @@ def delete_money_account(
         )
     acct.is_active = False
     db.commit()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# TO PAY — every obligation in one list: loans, money received to pay on, unpaid bills
+# ══════════════════════════════════════════════════════════════════════════════
+
+DEBT_KIND = {"loan": "loan", "recurring": "recurring", "advance": "advance", "bill": "bill"}
+
+
+def _to_xaf(db: Session, amount: float, currency: Optional[str]) -> float:
+    from app.modules.finance.ledger import _rate
+    return float(amount or 0) * _rate(db, currency or "XAF")
+
+
+@router.get("/obligations")
+def list_obligations(
+    db: Session = Depends(get_db),
+    current_user=Depends(require_permission("finance:summary")),
+):
+    """Everything still to pay, soonest first: open debts (loans, recurring, money received to pay
+    on someone's behalf, bills owed) and unpaid expenses (rent…). Amounts in XAF."""
+    cid = current_user.company_id
+    today = datetime.utcnow().date()
+    items = []
+    debts = db.query(Debt).filter(
+        Debt.company_id == cid, Debt.deleted_at.is_(None),
+        Debt.status.notin_(["paid_off", "cancelled", "written_off"]), Debt.outstanding > 0,
+    ).all()
+    for d in debts:
+        due = d.next_due_date or d.deadline_date
+        items.append({
+            "kind": DEBT_KIND.get(d.debt_type, "loan"), "source": "debt", "id": d.id,
+            "label": d.purpose, "who": d.creditor_name, "number": d.debt_number,
+            "amount": round(_to_xaf(db, d.outstanding, d.currency), 2),
+            "amount_original": float(d.outstanding), "currency": d.currency or "XAF",
+            "installment": float(d.installment_amount or 0) or None,
+            "due": due.date().isoformat() if due else None,
+            "stress": d.stress or "worry",
+        })
+        # What falls due on that date: the instalment, or all of it.
+        inst = _to_xaf(db, d.installment_amount, d.currency) if d.installment_amount else 0
+        items[-1]["due_amount"] = round(min(inst, items[-1]["amount"]) if inst else items[-1]["amount"], 2)
+    bills = db.query(FinanceExpense).filter(
+        FinanceExpense.company_id == cid, FinanceExpense.deleted_at.is_(None),
+        FinanceExpense.status.in_(["pending", "approved", "overdue"]),
+    ).all()
+    for e in bills:
+        items.append({
+            "kind": "rent" if e.category == "rent" else "bill", "source": "expense", "id": e.id,
+            "label": e.description, "who": e.ref_label, "number": e.expense_number,
+            "amount": float(e.amount_base or 0), "amount_original": float(e.amount or 0),
+            "currency": e.currency or "XAF", "installment": None,
+            "due": e.date.date().isoformat() if e.date else None,
+            "due_amount": float(e.amount_base or 0),
+            "stress": None,
+        })
+    for it in items:
+        if not it["due"]:
+            it["urgency"], it["days"] = "later", None
+            continue
+        days = (date.fromisoformat(it["due"]) - today).days
+        it["days"] = days
+        it["urgency"] = "overdue" if days < 0 else "soon" if days <= 7 else "later"
+    # Unpaid bills weigh more once late.
+    for it in items:
+        if it["stress"] is None:
+            it["stress"] = "high" if it["urgency"] == "overdue" else "worry"
+    # Most stressful first, then the most urgent.
+    order = {"overdue": 0, "soon": 1, "later": 2}
+    weight = {"high": 0, "worry": 1, "calm": 2}
+    items.sort(key=lambda i: (weight.get(i["stress"], 1), order[i["urgency"]], i["due"] or "9999"))
+    def tot(u):
+        key = "amount" if u is None else "due_amount"
+        return round(sum(i[key] for i in items if u is None or i["urgency"] == u), 2)
+    return {
+        "items": items,
+        "total": tot(None), "overdue": tot("overdue"), "due_soon": tot("soon"),
+        "count_overdue": sum(1 for i in items if i["urgency"] == "overdue"),
+        "stressful": round(sum(i["amount"] for i in items if i["stress"] == "high"), 2),
+        "count_stressful": sum(1 for i in items if i["stress"] == "high"),
+        "currency": "XAF",
+    }
+
+
+@router.post("/expenses/{expense_id}/pay")
+def pay_expense(
+    expense_id: int,
+    payment_method: str = "cash",
+    money_account_id: Optional[int] = None,
+    paid_on: Optional[date] = None,
+    db: Session = Depends(get_db),
+    current_user=Depends(require_permission("finance:expenses")),
+):
+    """Mark an unpaid expense (rent, bill) as paid; it then counts in the period of the payment date."""
+    e = db.query(FinanceExpense).filter_by(id=expense_id, company_id=current_user.company_id, deleted_at=None).first()
+    if not e:
+        raise HTTPException(404, "Expense not found")
+    if e.status == "paid":
+        return e
+    e.status = "paid"
+    e.payment_method = payment_method
+    if paid_on:
+        e.date = datetime(paid_on.year, paid_on.month, paid_on.day, 12)
+    if money_account_id:
+        acc = db.query(MoneyAccount).filter_by(id=money_account_id, company_id=current_user.company_id).first()
+        if acc:
+            e.money_account_id = acc.id
+            acc.current_balance = float(acc.current_balance or 0) - float(e.amount_base or 0)
+    db.commit()
+    db.refresh(e)
+    return e
