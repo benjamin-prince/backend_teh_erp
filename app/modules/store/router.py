@@ -15,11 +15,11 @@ from sqlalchemy.orm import Session
 from app.core.database import get_db
 from app.core.dependencies import require_permission
 from app.modules.customers.models import Customer
-from app.modules.finance.extended_models import IncomeRecord, MoneyAccount
+from app.modules.finance.extended_models import IncomeRecord, Location as LocationEntry, MoneyAccount
 from app.modules.finance.extended_router import _account_for, _move, _next_number, _require_cheque_photo
 from app.modules.finance.ledger import _rate
 from app.modules.orders.models import Order, OrderItem
-from app.modules.stock.models import Product, StockMovement
+from app.modules.stock.models import Product, StockItem, StockMovement
 from app.modules.stock.service import get_or_create_stock_item, update_stock_status
 from app.modules.stock.shop_order_models import ShopOrder
 
@@ -35,6 +35,7 @@ class SaleItem(BaseModel):
     quantity: int
     unit_price: float
     serials: Optional[str] = None
+    location_id: Optional[int] = None          # location the product is taken from (None: not placed)
 
 
 class SaleIn(BaseModel):
@@ -57,6 +58,84 @@ def _walk_in(db: Session, company_id: int, user_id: int) -> Customer:
     from app.modules.customers.controller import create_customer
     return create_customer(db, {"company_id": company_id, "first_name": WALK_IN, "last_name": "",
                                 "entity_type": "individual", "customer_type": "retail", "country": "Cameroon"}, user_id)
+
+
+def _loc_name(db: Session, location_id: Optional[int]) -> str:
+    if not location_id:
+        return "not placed"
+    loc = db.get(LocationEntry, location_id)
+    return loc.name if loc else f"location #{location_id}"
+
+
+def _where(db: Session, company_id: int, product_id: int) -> str:
+    rows = db.query(StockItem).filter(StockItem.product_id == product_id, StockItem.quantity > 0).all()
+    return ", ".join(f"{r.quantity} at {_loc_name(db, r.location_id)}" for r in rows)
+
+
+@router.get("/stock")
+def stock_by_location(db: Session = Depends(get_db), current_user=Depends(require_permission("stock:read"))):
+    """Every active product with how many are at each business location."""
+    cid = current_user.company_id
+    names = {l.id: l.name for l in db.query(LocationEntry).filter(LocationEntry.company_id == cid).all()}
+    products = (db.query(Product).filter(Product.company_id == cid, Product.deleted_at.is_(None))
+                .order_by(Product.name).all())
+    items = (db.query(StockItem).join(Product, StockItem.product_id == Product.id)
+             .filter(Product.company_id == cid).all())
+    by_product: dict[int, list] = {}
+    for it in items:
+        by_product.setdefault(it.product_id, []).append(it)
+    out = []
+    for p in products:
+        if getattr(p, "is_active", True) is False:
+            continue
+        rows = by_product.get(p.id, [])
+        out.append({
+            "id": p.id, "name": p.name, "sku": p.sku, "unit": p.unit,
+            "selling_price": float(p.sell_price) if p.sell_price is not None else None,
+            "total": sum(int(r.quantity or 0) for r in rows),
+            "locations": [{"location_id": r.location_id, "name": names.get(r.location_id, "Not placed") if r.location_id else "Not placed",
+                           "quantity": int(r.quantity or 0)} for r in rows if (r.quantity or 0) > 0],
+        })
+    return out
+
+
+class MoveIn(BaseModel):
+    product_id: int
+    quantity: int
+    from_location_id: Optional[int] = None     # None: stock not placed yet
+    to_location_id: int
+    note: Optional[str] = None
+
+
+@router.post("/stock/move", status_code=201)
+def move_stock(body: MoveIn, db: Session = Depends(get_db), current_user=Depends(require_permission("stock:receive"))):
+    """Stock carried from one location to another (or placed at a location for the first time)."""
+    cid = current_user.company_id
+    if body.quantity <= 0:
+        raise HTTPException(422, "Quantity must be more than 0.")
+    if body.from_location_id == body.to_location_id:
+        raise HTTPException(422, "Choose two different places.")
+    if not db.query(LocationEntry).filter_by(id=body.to_location_id, company_id=cid).first():
+        raise HTTPException(404, "Location not found")
+    p = db.query(Product).filter(Product.id == body.product_id, Product.company_id == cid,
+                                 Product.deleted_at.is_(None)).first()
+    if not p:
+        raise HTTPException(404, "Product not found")
+    src = get_or_create_stock_item(db, p, cid, body.from_location_id)
+    if (src.quantity or 0) < body.quantity:
+        raise HTTPException(422, f"Only {src.quantity or 0} {p.name} at {_loc_name(db, body.from_location_id)}.")
+    dst = get_or_create_stock_item(db, p, cid, body.to_location_id)
+    a, b = _loc_name(db, body.from_location_id), _loc_name(db, body.to_location_id)
+    why = f"Transfert {a} → {b}" + (f" — {body.note.strip()}" if body.note and body.note.strip() else "")
+    src.quantity -= body.quantity
+    dst.quantity = (dst.quantity or 0) + body.quantity
+    for it in (src, dst):
+        it.min_quantity = p.reorder_level or 5
+        update_stock_status(it)
+    db.add(StockMovement(stock_item_id=src.id, movement_type="out", quantity=body.quantity, reason=why, created_by=current_user.id))
+    db.add(StockMovement(stock_item_id=dst.id, movement_type="in", quantity=body.quantity, reason=why, created_by=current_user.id))
+    db.commit()
+    return {"from": a, "to": b, "quantity": body.quantity, "product": p.name}
 
 
 @router.post("/sales", status_code=201)
@@ -92,9 +171,11 @@ def create_sale(body: SaleIn, db: Session = Depends(get_db),
                                      Product.deleted_at.is_(None)).first()
         if not p:
             raise HTTPException(404, f"Product not found: {i.description}")
-        si = get_or_create_stock_item(db, p, cid)
+        si = get_or_create_stock_item(db, p, cid, i.location_id)
         if (si.quantity or 0) < i.quantity:
-            raise HTTPException(422, f"Only {si.quantity or 0} {p.name} in stock. Receive stock first (Stock > Movement in).")
+            where = _where(db, cid, p.id)
+            raise HTTPException(422, f"Only {si.quantity or 0} {p.name} at {_loc_name(db, i.location_id)}."
+                                     + (f" In stock: {where}." if where else " Receive stock first."))
         stock.append((p, si, i))
 
     from app.modules.companies.controller import next_sequence
@@ -119,7 +200,8 @@ def create_sale(body: SaleIn, db: Session = Depends(get_db),
         si.min_quantity = p.reorder_level or 5
         update_stock_status(si)
         db.add(StockMovement(stock_item_id=si.id, movement_type="out", quantity=i.quantity,
-                             reason=f"Vente directe {order.order_number}", created_by=current_user.id))
+                             reason=f"Vente directe {order.order_number} — {_loc_name(db, i.location_id)}",
+                             reference_id=order.id, created_by=current_user.id))
 
     rate = _rate(db, body.currency)
     inc = IncomeRecord(

@@ -154,6 +154,8 @@ async def lifespan(app: FastAPI):
             "ALTER TABLE money_accounts ADD COLUMN IF NOT EXISTS account_number VARCHAR(100)",
             "ALTER TABLE money_accounts ADD COLUMN IF NOT EXISTS linked_account_id INTEGER",
             "ALTER TABLE money_transfers ADD COLUMN IF NOT EXISTS proof_url VARCHAR(500)",
+            "ALTER TABLE stock_items ADD COLUMN IF NOT EXISTS location_id INTEGER",
+            "CREATE INDEX IF NOT EXISTS ix_stock_items_location ON stock_items (location_id)",
             # Some debts have no fixed date to be paid.
             "ALTER TABLE debts ALTER COLUMN deadline_date DROP NOT NULL",
             "ALTER TABLE finance_expenses ADD COLUMN IF NOT EXISTS stress VARCHAR(10)",

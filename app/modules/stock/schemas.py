@@ -142,6 +142,7 @@ class StockMovementCreate(BaseModel):
     movement_type: str
     quantity: float
     reason: Optional[str] = None
+    location_id: Optional[int] = None   # business location the stock comes in to / goes out of
 
 
 class StockAdjust(BaseModel):
