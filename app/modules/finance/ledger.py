@@ -8,11 +8,11 @@ so it is written once and removed with what it came from.
 """
 from datetime import date, datetime
 
-from sqlalchemy import event, func, update
+from sqlalchemy import event, func, select, update
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import get_history
 
-from app.modules.finance.extended_models import FinanceExpense, IncomeRecord
+from app.modules.finance.extended_models import FinanceExpense, IncomeRecord, MoneyAccount
 
 DEFAULT_USD_XAF = 600.0
 
@@ -76,22 +76,63 @@ def _exists(db: Session, model, source: str) -> bool:
     return db.query(model.id).filter(model.source == source, model.deleted_at.is_(None)).first() is not None
 
 
+# ── Money accounts: no business money outside an account or a location safebox ──
+
+def default_account(db: Session, company_id: int, method: str | None):
+    """The account a payment made by `method` goes into, as set in Finance > Accounts ("default for")."""
+    method = (method or "cash").lower()
+    rows = db.execute(select(MoneyAccount.id, MoneyAccount.default_for).where(
+        MoneyAccount.company_id == company_id, MoneyAccount.is_active.is_(True),
+        MoneyAccount.default_for.isnot(None))).all()
+    for any_ok in (False, True):
+        for aid, dflt in rows:
+            methods = {m.strip().lower() for m in (dflt or "").split(",") if m.strip()}
+            if method in methods or (any_ok and "*" in methods):
+                return aid
+    return None
+
+
+def account_amount(db: Session, account_id: int, amount, currency, amount_base) -> float:
+    """What an entry is worth in its account's currency."""
+    cur = db.execute(select(MoneyAccount.currency).where(MoneyAccount.id == account_id)).scalar() or "XAF"
+    cur, ecur = cur.upper(), (currency or "XAF").upper()
+    if cur == ecur:
+        return float(amount or 0)
+    base = float(amount_base or 0)
+    return base if cur == "XAF" else base / (_rate(db, cur) or 1)
+
+
+def move_balance(db: Session, account_id: int | None, delta: float):
+    """Add delta to an account balance (a plain UPDATE: safe inside a flush hook)."""
+    if account_id and delta:
+        db.connection().execute(update(MoneyAccount).where(MoneyAccount.id == account_id)
+                                .values(current_balance=MoneyAccount.current_balance + delta))
+
+
 def _remove(db: Session, source: str):
     # A plain UPDATE: changes to loaded objects made inside a flush hook are dropped.
     now = datetime.utcnow()
-    for model in (IncomeRecord, FinanceExpense):
+    for model, sign in ((IncomeRecord, -1), (FinanceExpense, 1)):
+        rows = db.connection().execute(select(
+            model.money_account_id, model.amount, model.currency, model.amount_base, model.status,
+        ).where(model.source == source, model.deleted_at.is_(None))).all()
+        for acc, amount, cur, base, status in rows:
+            if acc and status in ("received", "paid"):
+                move_balance(db, acc, sign * account_amount(db, acc, amount, cur, base))
         db.connection().execute(
             update(model).where(model.source == source, model.deleted_at.is_(None)).values(deleted_at=now))
 
 
 def _income(db, nums, *, source, company_id, branch_id=None, when, amount, currency, description, category,
-            ref_model, ref_id, ref_label, method, user_id, customer_id=None, tracking_number=None):
+            ref_model, ref_id, ref_label, method, user_id, customer_id=None, tracking_number=None,
+            account_id=None, balance_done=False):
     if not amount or _exists(db, IncomeRecord, source):
         return
     creator = _user(db, company_id, user_id)
     if not creator:   # never break the payment itself
         return
     rate = _rate(db, currency)
+    acc = account_id or default_account(db, company_id, method)   # None: listed in "not in any account"
     db.add(IncomeRecord(
         company_id=company_id, branch_id=branch_id,
         income_number=nums.next(db, IncomeRecord, "INC", company_id),
@@ -100,18 +141,22 @@ def _income(db, nums, *, source, company_id, branch_id=None, when, amount, curre
         customer_id=customer_id, tracking_number=tracking_number,
         amount=float(amount), currency=(currency or "XAF").upper(), exchange_rate=rate,
         amount_base=float(amount) * rate, payment_method=method or "cash", status="received",
-        created_by=creator, source=source,
+        created_by=creator, source=source, money_account_id=acc,
     ))
+    if acc and not balance_done:
+        move_balance(db, acc, account_amount(db, acc, amount, currency, float(amount) * rate))
 
 
 def _expense(db, nums, *, source, company_id, branch_id=None, when, amount, currency, description, category,
-             ref_model, ref_id, ref_label, method, user_id, customer_id=None):
+             ref_model, ref_id, ref_label, method, user_id, customer_id=None,
+             account_id=None, balance_done=False):
     if not amount or _exists(db, FinanceExpense, source):
         return
     creator = _user(db, company_id, user_id)
     if not creator:   # never break the payment itself
         return
     rate = _rate(db, currency)
+    acc = account_id or default_account(db, company_id, method)   # None: listed in "not in any account"
     db.add(FinanceExpense(
         company_id=company_id, branch_id=branch_id,
         expense_number=nums.next(db, FinanceExpense, "EXP", company_id),
@@ -120,8 +165,10 @@ def _expense(db, nums, *, source, company_id, branch_id=None, when, amount, curr
         customer_id=customer_id,
         amount=float(amount), currency=(currency or "XAF").upper(), exchange_rate=rate,
         amount_base=float(amount) * rate, payment_method=method or "cash", status="paid",
-        created_by=creator, source=source,
+        created_by=creator, source=source, money_account_id=acc,
     ))
+    if acc and not balance_done:
+        move_balance(db, acc, -account_amount(db, acc, amount, currency, float(amount) * rate))
 
 
 def _val(v) -> str:
@@ -165,6 +212,7 @@ def _post_debt_payment(db, nums, p):
     d = db.get(Debt, p.debt_id)
     label = f"{d.debt_number} — {d.creditor_name}" if d else f"Debt #{p.debt_id}"
     _expense(db, nums, source=f"debt_payment:{p.id}", company_id=p.company_id, when=p.payment_date,
+             account_id=p.money_account_id, balance_done=bool(p.money_account_id),
              amount=p.amount, currency=getattr(d, "currency", None) or "XAF", method=p.payment_method,
              user_id=p.created_by, description=f"Remboursement dette {label}", category="debt_repayment",
              ref_model="debt", ref_id=p.debt_id, ref_label=label)
