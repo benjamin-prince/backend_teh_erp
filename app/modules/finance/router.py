@@ -569,6 +569,7 @@ class DebtCreate(BaseModel):
     deadline_date:       Optional[datetime] = None
     next_due_date:       Optional[datetime] = None
     status:              str             = "active"
+    stress:              Optional[str]   = None      # calm | worry | high
     notes:               Optional[str]   = None
 
 
@@ -588,6 +589,7 @@ class DebtUpdate(BaseModel):
     deadline_date:       Optional[datetime] = None
     next_due_date:       Optional[datetime] = None
     status:              Optional[str]      = None
+    stress:              Optional[str]      = None
     notes:               Optional[str]      = None
 
 
@@ -661,6 +663,7 @@ def create_debt(
         end_date=body.end_date,
         next_due_date=body.next_due_date,
         status=body.status,
+        stress=body.stress,
         notes=body.notes,
         created_by=current_user.id,
     )
