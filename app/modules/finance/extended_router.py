@@ -51,6 +51,10 @@ def _in_period(q, col, period: Optional[str], date_from: Optional[date] = None, 
 NO_ACCOUNT = ("Choose the account or safebox the money went into or came out of "
               "(or set a default account for this payment method in Finance > Accounts).")
 
+def _require_cheque_photo(method: Optional[str], receipt_url: Optional[str]):
+    if (method or "").lower() == "cheque" and not (receipt_url or "").strip():
+        raise HTTPException(422, "Attach a photo of the cheque.")
+
 
 def _account_for(db: Session, company_id: int, account_id: Optional[int], method: Optional[str]) -> MoneyAccount:
     """No business money outside an account or a location safebox: the account given, else the
@@ -279,6 +283,8 @@ def create_income(
         body.exchange_rate = _rate(db, body.currency)
     amount_base = body.amount * body.exchange_rate
     acc = _account_for(db, current_user.company_id, body.money_account_id, body.payment_method) if body.status == "received" else None
+    if body.status == "received":
+        _require_cheque_photo(body.payment_method, body.receipt_url)
     record = IncomeRecord(
         company_id    = current_user.company_id,
         branch_id     = current_user.branch_id,
@@ -382,6 +388,8 @@ def create_finance_expense(
         body.exchange_rate = _rate(db, body.currency)
     amount_base = body.amount * body.exchange_rate
     acc = _account_for(db, current_user.company_id, body.money_account_id, body.payment_method) if body.status == "paid" else None
+    if body.status == "paid":
+        _require_cheque_photo(body.payment_method, body.receipt_url)
     record = FinanceExpense(
         company_id    = current_user.company_id,
         branch_id     = current_user.branch_id,
@@ -1071,17 +1079,26 @@ class TransferIn(BaseModel):
     amount_to:       Optional[float] = None   # what arrived, if another currency (default: converted)
     date:            Optional[str]   = None
     reference:       Optional[str]   = None
+    proof_url:       Optional[str]   = None   # required: photo of the deposit slip / cheque / receipt
     note:            Optional[str]   = None
 
 
-def _transfer_out(t, accounts):
+def _who(db: Session, user_id: Optional[int]) -> Optional[str]:
+    from app.modules.users.models import User
+    u = db.get(User, user_id) if user_id else None
+    return f"{u.first_name or ''} {u.last_name or ''}".strip() if u else None
+
+
+def _transfer_out(t, accounts, db=None):
     a = {x.id: x for x in accounts}
     f, to = a.get(t.from_account_id), a.get(t.to_account_id)
     return {"id": t.id, "date": t.date.date().isoformat(), "amount": float(t.amount), "amount_to": float(t.amount_to),
             "from": f.name if f else None, "from_currency": f.currency if f else None,
             "to": to.name if to else None, "to_currency": to.currency if to else None,
             "from_account_id": t.from_account_id, "to_account_id": t.to_account_id,
-            "reference": t.reference, "note": t.note}
+            "reference": t.reference, "note": t.note, "proof_url": t.proof_url,
+            "created_by": _who(db, t.created_by) if db else None,
+            "created_at": t.created_at.isoformat() if t.created_at else None}
 
 
 @router.get("/transfers")
@@ -1097,7 +1114,7 @@ def list_transfers(
         q = q.filter(or_(MoneyTransfer.from_account_id == account_id, MoneyTransfer.to_account_id == account_id))
     rows = q.order_by(MoneyTransfer.date.desc(), MoneyTransfer.id.desc()).limit(limit).all()
     accounts = db.query(MoneyAccount).filter_by(company_id=current_user.company_id).all()
-    return [_transfer_out(t, accounts) for t in rows]
+    return [_transfer_out(t, accounts, db) for t in rows]
 
 
 @router.post("/transfers", status_code=201)
@@ -1111,6 +1128,8 @@ def create_transfer(
         raise HTTPException(422, "Choose two different accounts")
     if body.amount <= 0:
         raise HTTPException(422, "Enter the amount")
+    if not (body.proof_url or "").strip():
+        raise HTTPException(422, "Attach a photo of the proof (deposit slip, cheque or transfer receipt).")
     f = _get_account_or_404(body.from_account_id, current_user.company_id, db)
     to = _get_account_or_404(body.to_account_id, current_user.company_id, db)
     if body.amount_to and body.amount_to > 0:
@@ -1122,13 +1141,14 @@ def create_transfer(
         arrived = body.amount * _rate(db, f.currency) / (_rate(db, to.currency) or 1)
     t = MoneyTransfer(company_id=current_user.company_id, date=_parse_date(body.date) or datetime.utcnow(),
                       from_account_id=f.id, to_account_id=to.id, amount=body.amount, amount_to=round(arrived, 2),
-                      reference=body.reference, note=body.note, created_by=current_user.id)
+                      reference=body.reference, proof_url=body.proof_url.strip(), note=body.note,
+                      created_by=current_user.id)
     f.current_balance = float(f.current_balance or 0) - body.amount
     to.current_balance = float(to.current_balance or 0) + float(t.amount_to)
     db.add(t)
     db.commit()
     db.refresh(t)
-    return _transfer_out(t, [f, to])
+    return _transfer_out(t, [f, to], db)
 
 
 @router.delete("/transfers/{transfer_id}", status_code=204)
@@ -1422,6 +1442,7 @@ def pay_expense(
     payment_method: str = "cash",
     money_account_id: Optional[int] = None,
     paid_on: Optional[date] = None,
+    receipt_url: Optional[str] = None,
     db: Session = Depends(get_db),
     current_user=Depends(require_permission("finance:expenses")),
 ):
@@ -1435,7 +1456,11 @@ def pay_expense(
     e.status = "paid"
     if paid_on:
         e.date = datetime(paid_on.year, paid_on.month, paid_on.day, 12)
+    _require_cheque_photo(payment_method, receipt_url or e.receipt_url)
     acc = _account_for(db, current_user.company_id, money_account_id, payment_method)
+    if receipt_url:
+        e.receipt_url = receipt_url
+    e.approved_by = current_user.id
     e.money_account_id = acc.id
     _move(db, acc, e.amount, e.currency, e.amount_base, -1)
     db.commit()

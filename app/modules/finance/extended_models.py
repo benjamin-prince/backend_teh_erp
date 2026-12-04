@@ -61,6 +61,7 @@ class MoneyTransfer(Base):
     amount          = Column(Numeric(16,2), nullable=False)   # in the "from" account's currency
     amount_to       = Column(Numeric(16,2), nullable=False)   # what arrived, in the "to" account's currency
     reference       = Column(String(200), nullable=True)
+    proof_url       = Column(String(500), nullable=True)   # photo of the deposit slip / cheque / transfer receipt
     note            = Column(Text, nullable=True)
     created_by      = Column(Integer, ForeignKey("users.id"), nullable=False)
     created_at      = Column(DateTime, nullable=False, default=datetime.utcnow)
