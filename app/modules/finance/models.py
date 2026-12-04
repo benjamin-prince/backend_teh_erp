@@ -140,6 +140,13 @@ class CashSession(Base):
     closed_at       = Column(DateTime, nullable=True)
     approved_by     = Column(Integer, nullable=True)
     notes           = Column(Text, nullable=True)
+    # Cash drawer of one safebox (Store > Cash drawer): counted at opening and at closing
+    money_account_id = Column(Integer, nullable=True, index=True)
+    opening_expected = Column(Numeric(14, 2), nullable=True)   # what the books said at opening
+    opening_note     = Column(Text, nullable=True)
+    closing_note     = Column(Text, nullable=True)
+    closed_by        = Column(Integer, nullable=True)
+    approved_at      = Column(DateTime, nullable=True)
 
     __table_args__ = (Index("ix_cash_session_company_status", "company_id", "status"),)
 
