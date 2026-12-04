@@ -102,6 +102,7 @@ from app.modules.cargo.pickup import (  # noqa: F401  (model → create_all)
 )
 from app.modules.stock.router import router as stock_router
 from app.modules.orders.router import router as orders_router
+from app.modules.store.router import router as store_router
 from app.modules.infrastructure_services.router import router as infra_router
 from app.modules.commissions.router import router as commissions_router
 from app.modules.finance.router import router as finance_router
@@ -317,6 +318,7 @@ app.include_router(cargo_routes_router)
 app.include_router(packing_router)
 app.include_router(stock_router)
 app.include_router(orders_router)
+app.include_router(store_router)              # direct sales + online store orders
 app.include_router(infra_router)
 app.include_router(commissions_router)
 app.include_router(finance_extended_router)
