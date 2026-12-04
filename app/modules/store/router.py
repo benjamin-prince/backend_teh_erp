@@ -250,6 +250,10 @@ def create_sale(body: SaleIn, db: Session = Depends(get_db),
         raise HTTPException(422, "The total must be more than 0.")
     _require_cheque_photo(body.payment_method, body.receipt_url)
     acc = _account_for(db, cid, body.money_account_id, body.payment_method)
+    if acc.type in ("safebox", "cash"):
+        from app.modules.store.cash import open_session
+        if not open_session(db, acc.id):
+            raise HTTPException(422, f"Open the day for {acc.name} first (Store > Cash drawer): count the cash in it.")
 
     if body.customer_id:
         customer = db.query(Customer).filter_by(id=body.customer_id, company_id=cid).first()

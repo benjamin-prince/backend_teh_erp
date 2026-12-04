@@ -104,6 +104,7 @@ from app.modules.cargo.pickup import (  # noqa: F401  (model → create_all)
 from app.modules.stock.router import router as stock_router
 from app.modules.orders.router import router as orders_router
 from app.modules.store.router import router as store_router
+from app.modules.store.cash import router as cash_router
 from app.modules.infrastructure_services.router import router as infra_router
 from app.modules.commissions.router import router as commissions_router
 from app.modules.finance.router import router as finance_router
@@ -156,6 +157,12 @@ async def lifespan(app: FastAPI):
             "ALTER TABLE money_accounts ADD COLUMN IF NOT EXISTS linked_account_id INTEGER",
             "ALTER TABLE money_transfers ADD COLUMN IF NOT EXISTS proof_url VARCHAR(500)",
             "ALTER TABLE stock_items ADD COLUMN IF NOT EXISTS location_id INTEGER",
+            "ALTER TABLE cash_sessions ADD COLUMN IF NOT EXISTS money_account_id INTEGER",
+            "ALTER TABLE cash_sessions ADD COLUMN IF NOT EXISTS opening_expected NUMERIC(14,2)",
+            "ALTER TABLE cash_sessions ADD COLUMN IF NOT EXISTS opening_note TEXT",
+            "ALTER TABLE cash_sessions ADD COLUMN IF NOT EXISTS closing_note TEXT",
+            "ALTER TABLE cash_sessions ADD COLUMN IF NOT EXISTS closed_by INTEGER",
+            "ALTER TABLE cash_sessions ADD COLUMN IF NOT EXISTS approved_at TIMESTAMP",
             "CREATE INDEX IF NOT EXISTS ix_stock_items_location ON stock_items (location_id)",
             # Some debts have no fixed date to be paid.
             "ALTER TABLE debts ALTER COLUMN deadline_date DROP NOT NULL",
@@ -321,7 +328,8 @@ app.include_router(cargo_routes_router)
 app.include_router(packing_router)
 app.include_router(stock_router)
 app.include_router(orders_router)
-app.include_router(store_router)              # direct sales + online store orders
+app.include_router(store_router)
+app.include_router(cash_router)               # cash drawer: count each safebox at open and close              # direct sales + online store orders
 app.include_router(infra_router)
 app.include_router(commissions_router)
 app.include_router(finance_extended_router)
