@@ -309,7 +309,7 @@ def create_stock_movement(
     if not product:
         raise HTTPException(404, "Product not found")
 
-    item = get_or_create_stock_item(db, product, current_user.company_id)
+    item = get_or_create_stock_item(db, product, current_user.company_id, body.location_id)
 
     if body.movement_type == "out":
         if item.quantity - qty < 0:

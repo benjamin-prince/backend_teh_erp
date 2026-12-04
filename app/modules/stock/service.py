@@ -134,6 +134,7 @@ def stock_item_out(item: StockItem) -> dict:
         "id": item.id,
         "product_id": item.product_id,
         "warehouse_id": item.warehouse_id,
+        "location_id": item.location_id,
         "quantity": item.quantity,
         "reserved": item.reserved_qty,
         "available": item.available_qty,
@@ -154,8 +155,12 @@ def movement_out(mv: StockMovement, product_id: int) -> dict:
     }
 
 
-def get_or_create_stock_item(db: Session, product: Product, company_id: int) -> StockItem:
-    item = db.query(StockItem).filter_by(product_id=product.id).first()
+def get_or_create_stock_item(db: Session, product: Product, company_id: int,
+                             location_id: int | None = None) -> StockItem:
+    """The product's stock at one business location (None: stock not placed at a location yet)."""
+    item = db.query(StockItem).filter(StockItem.product_id == product.id,
+                                      StockItem.location_id.is_(None) if location_id is None
+                                      else StockItem.location_id == location_id).first()
     if item:
         return item
 
@@ -181,6 +186,7 @@ def get_or_create_stock_item(db: Session, product: Product, company_id: int) -> 
     item = StockItem(
         product_id=product.id,
         warehouse_id=warehouse.id,
+        location_id=location_id,
         quantity=0,
         reserved_qty=0,
         min_quantity=product.reorder_level or 5,

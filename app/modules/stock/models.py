@@ -122,6 +122,8 @@ class StockItem(Base):
     id = Column(Integer, primary_key=True)
     product_id = Column(Integer, ForeignKey("products.id"), nullable=False)
     warehouse_id = Column(Integer, ForeignKey("warehouses.id"), nullable=False)
+    # Business location holding this stock (Finance > Locations: Logpom…); None = not placed yet
+    location_id = Column(Integer, nullable=True, index=True)
 
     quantity = Column(Integer, default=0, nullable=False)
     reserved_qty = Column(Integer, default=0, nullable=False)
