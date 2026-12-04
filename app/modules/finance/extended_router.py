@@ -1133,7 +1133,7 @@ def list_obligations(
             "currency": e.currency or "XAF", "installment": None,
             "due": e.date.date().isoformat() if e.date else None,
             "due_amount": float(e.amount_base or 0),
-            "stress": None,
+            "stress": e.stress or "worry",
         })
     for it in items:
         if not it["due"]:
@@ -1142,10 +1142,6 @@ def list_obligations(
         days = (date.fromisoformat(it["due"]) - today).days
         it["days"] = days
         it["urgency"] = "overdue" if days < 0 else "soon" if days <= 7 else "later"
-    # Unpaid bills weigh more once late.
-    for it in items:
-        if it["stress"] is None:
-            it["stress"] = "high" if it["urgency"] == "overdue" else "worry"
     # Most stressful first, then the most urgent.
     order = {"overdue": 0, "soon": 1, "later": 2}
     weight = {"high": 0, "worry": 1, "calm": 2}
@@ -1161,6 +1157,28 @@ def list_obligations(
         "count_stressful": sum(1 for i in items if i["stress"] == "high"),
         "currency": "XAF",
     }
+
+
+class StressIn(BaseModel):
+    stress: str
+
+
+@router.patch("/expenses/{expense_id}/stress")
+def set_expense_stress(
+    expense_id: int,
+    body: StressIn,
+    db: Session = Depends(get_db),
+    current_user=Depends(require_permission("finance:expenses")),
+):
+    """How much an unpaid bill weighs on me: only the user decides (calm | worry | high)."""
+    if body.stress not in ("calm", "worry", "high"):
+        raise HTTPException(422, "stress must be calm, worry or high")
+    e = db.query(FinanceExpense).filter_by(id=expense_id, company_id=current_user.company_id, deleted_at=None).first()
+    if not e:
+        raise HTTPException(404, "Expense not found")
+    e.stress = body.stress
+    db.commit()
+    return {"id": e.id, "stress": e.stress}
 
 
 @router.post("/expenses/{expense_id}/pay")
