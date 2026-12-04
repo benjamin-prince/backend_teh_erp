@@ -16,7 +16,7 @@ from app.core.database import get_db
 from app.core.dependencies import get_current_user, require_permission
 from app.modules.finance.models import Debt, DebtPayment
 from app.modules.finance.extended_models import (
-    IncomeRecord, FinanceExpense, Location, MoneyAccount,
+    IncomeRecord, FinanceExpense, Location, MoneyAccount, MoneyTransfer,
     Receivable, BudgetLine,
 )
 
@@ -46,6 +46,31 @@ def _in_period(q, col, period: Optional[str], date_from: Optional[date] = None, 
     if period == "year":
         return q.filter(func.extract("year", col) == now.year)
     return q
+
+
+NO_ACCOUNT = ("Choose the account or safebox the money went into or came out of "
+              "(or set a default account for this payment method in Finance > Accounts).")
+
+
+def _account_for(db: Session, company_id: int, account_id: Optional[int], method: Optional[str]) -> MoneyAccount:
+    """No business money outside an account or a location safebox: the account given, else the
+    default account for the payment method; refused when there is neither."""
+    from app.modules.finance.ledger import default_account
+    aid = account_id or default_account(db, company_id, method)
+    if not aid:
+        raise HTTPException(422, NO_ACCOUNT)
+    acc = db.query(MoneyAccount).filter_by(id=aid, company_id=company_id, is_active=True).first()
+    if not acc:
+        raise HTTPException(404, "Money account not found")
+    return acc
+
+
+def _move(db: Session, acc: Optional[MoneyAccount], amount, currency, amount_base, sign: int):
+    """Money in (+1) or out (-1) of an account, in the account's currency."""
+    if not acc:
+        return
+    from app.modules.finance.ledger import account_amount
+    acc.current_balance = float(acc.current_balance or 0) + sign * account_amount(db, acc.id, amount, currency, amount_base)
 
 
 def _next_number(db: Session, model, col, prefix: str, company_id: int) -> str:
@@ -250,6 +275,7 @@ def create_income(
         from app.modules.finance.ledger import _rate
         body.exchange_rate = _rate(db, body.currency)
     amount_base = body.amount * body.exchange_rate
+    acc = _account_for(db, current_user.company_id, body.money_account_id, body.payment_method) if body.status == "received" else None
     record = IncomeRecord(
         company_id    = current_user.company_id,
         branch_id     = current_user.branch_id,
@@ -265,18 +291,14 @@ def create_income(
         exchange_rate = body.exchange_rate,
         amount_base   = amount_base,
         payment_method   = body.payment_method,
-        money_account_id = body.money_account_id or None,
+        money_account_id = acc.id if acc else (body.money_account_id or None),
         status        = body.status,
         notes         = body.notes,
         receipt_url   = body.receipt_url,
         created_by    = current_user.id,
     )
     db.add(record)
-    # Update money account balance
-    if body.money_account_id:
-        acc = db.query(MoneyAccount).filter_by(id=body.money_account_id, company_id=current_user.company_id).first()
-        if acc:
-            acc.current_balance = float(acc.current_balance or 0) + amount_base
+    _move(db, acc, body.amount, body.currency, amount_base, +1)
     db.commit()
     db.refresh(record)
     return record
@@ -303,6 +325,9 @@ def delete_income(
     rec = db.query(IncomeRecord).filter_by(id=income_id, company_id=current_user.company_id).first()
     if not rec:
         raise HTTPException(404, "Income entry not found")
+    if rec.deleted_at is None and rec.status == "received" and rec.money_account_id:
+        acc = db.query(MoneyAccount).filter_by(id=rec.money_account_id, company_id=current_user.company_id).first()
+        _move(db, acc, rec.amount, rec.currency, rec.amount_base, -1)
     rec.deleted_at = datetime.utcnow()
     db.commit()
 
@@ -350,6 +375,7 @@ def create_finance_expense(
         from app.modules.finance.ledger import _rate
         body.exchange_rate = _rate(db, body.currency)
     amount_base = body.amount * body.exchange_rate
+    acc = _account_for(db, current_user.company_id, body.money_account_id, body.payment_method) if body.status == "paid" else None
     record = FinanceExpense(
         company_id    = current_user.company_id,
         branch_id     = current_user.branch_id,
@@ -365,17 +391,15 @@ def create_finance_expense(
         exchange_rate = body.exchange_rate,
         amount_base   = amount_base,
         payment_method   = body.payment_method,
-        money_account_id = body.money_account_id or None,
+        money_account_id = acc.id if acc else (body.money_account_id or None),
         status        = body.status,
         notes         = body.notes,
         receipt_url   = body.receipt_url,
         created_by    = current_user.id,
+        approved_by   = current_user.id if acc else None,   # who let the money out
     )
     db.add(record)
-    if body.money_account_id:
-        acc = db.query(MoneyAccount).filter_by(id=body.money_account_id, company_id=current_user.company_id).first()
-        if acc:
-            acc.current_balance = float(acc.current_balance or 0) - amount_base
+    _move(db, acc, body.amount, body.currency, amount_base, -1)
     db.commit()
     db.refresh(record)
     return record
@@ -478,11 +502,9 @@ def update_finance_expense(
     if body.payment_method is not None:
         rec.payment_method = body.payment_method
     becomes_paid = body.status == "paid" and rec.status != "paid"
-    if body.money_account_id and becomes_paid and not rec.money_account_id:
-        acc = db.query(MoneyAccount).filter_by(id=body.money_account_id, company_id=current_user.company_id).first()
-        if not acc:
-            raise HTTPException(404, "Account not found")
-        acc.current_balance = float(acc.current_balance or 0) - float(rec.amount_base or 0)
+    if becomes_paid and not rec.money_account_id:
+        acc = _account_for(db, current_user.company_id, body.money_account_id, rec.payment_method)
+        _move(db, acc, rec.amount, rec.currency, rec.amount_base, -1)
         rec.money_account_id = acc.id
     if body.status:
         rec.status = body.status
@@ -503,8 +525,7 @@ def delete_finance_expense(
     # A paid expense took money from its account: put it back.
     if rec.status == "paid" and rec.money_account_id:
         acc = db.query(MoneyAccount).filter_by(id=rec.money_account_id, company_id=current_user.company_id).first()
-        if acc:
-            acc.current_balance = float(acc.current_balance or 0) + float(rec.amount_base or 0)
+        _move(db, acc, rec.amount, rec.currency, rec.amount_base, +1)
     rec.deleted_at = datetime.utcnow()
     db.commit()
 
@@ -616,12 +637,13 @@ def record_debt_payment(
     d = db.query(Debt).filter_by(id=debt_id, company_id=current_user.company_id).first()
     if not d:
         raise HTTPException(404, "Debt not found")
+    acc = _account_for(db, current_user.company_id, body.money_account_id, body.payment_method)
     payment = DebtPayment(
         company_id       = current_user.company_id,
         debt_id          = debt_id,
         amount           = body.amount,
         payment_date     = _parse_date(body.payment_date) or datetime.utcnow(),
-        money_account_id = body.money_account_id or None,
+        money_account_id = acc.id,
         payment_method   = body.payment_method,
         note             = body.note,
         created_by       = current_user.id,
@@ -640,10 +662,10 @@ def record_debt_payment(
         if d.status == "overdue":
             d.status = "active"
     d.updated_at = datetime.utcnow()
-    # Debit account
-    acc = db.query(MoneyAccount).filter_by(id=body.money_account_id, company_id=current_user.company_id).first()
-    if acc:
-        acc.current_balance = float(acc.current_balance or 0) - body.amount
+    # Debit account (the ledger's expense for this payment does not move it again)
+    cur = d.currency or "XAF"
+    from app.modules.finance.ledger import _rate as _ledger_rate
+    _move(db, acc, body.amount, cur, body.amount * _ledger_rate(db, cur), -1)
     db.commit()
     db.refresh(d)
     return d
@@ -729,6 +751,7 @@ def collect_receivable(
     rec = db.query(Receivable).filter_by(id=receivable_id, company_id=current_user.company_id).first()
     if not rec:
         raise HTTPException(404, "Receivable not found")
+    acc = _account_for(db, current_user.company_id, body.money_account_id, body.payment_method)
     rec.paid_amount  = float(rec.paid_amount or 0) + body.amount
     rec.balance_due  = max(0, float(rec.amount) - float(rec.paid_amount))
     rec.status       = "collected" if rec.balance_due <= 0 else "partial"
@@ -742,13 +765,10 @@ def collect_receivable(
         category="receivables", ref_model="receivable", ref_id=rec.id, ref_label=rec.ref_label or rec.receivable_number,
         customer_id=rec.client_id, amount=body.amount, currency=rec.currency or "XAF", exchange_rate=rate,
         amount_base=body.amount * rate, payment_method=body.payment_method,
-        money_account_id=body.money_account_id or None, status="received", notes=body.note,
+        money_account_id=acc.id, status="received", notes=body.note,
         created_by=current_user.id, source=f"receivable:{rec.id}",
     ))
-    # Credit account
-    acc = db.query(MoneyAccount).filter_by(id=body.money_account_id, company_id=current_user.company_id).first()
-    if acc:
-        acc.current_balance = float(acc.current_balance or 0) + body.amount
+    _move(db, acc, body.amount, rec.currency or "XAF", body.amount * rate, +1)
     db.commit()
     db.refresh(rec)
     return rec
@@ -941,9 +961,14 @@ from app.modules.finance.extended_models import MoneyAccount
 
 class MoneyAccountCreate(BaseModel):
     name:            str
-    account_type:    str   = "cash"   # cash | bank | mobile_money | other
+    account_type:    str   = "cash"   # cash | safebox | bank | mobile_money | zelle | other
     currency:        str   = "XAF"
     opening_balance: float = 0.0
+    location_id:     Optional[int] = None   # a business location's safebox
+    default_for:     Optional[str] = None   # "cash,mobile_money": payments by these methods land here
+    provider:        Optional[str] = None   # bank name, Orange Money / MTN MoMo, Zelle
+    account_number:  Optional[str] = None   # account no., phone number, Zelle email/phone
+    linked_account_id: Optional[int] = None # Zelle: the bank account behind it
     notes:           Optional[str] = None
 
 
@@ -951,6 +976,11 @@ class MoneyAccountUpdate(BaseModel):
     name:         Optional[str]   = None
     type:         Optional[str]   = None
     currency:     Optional[str]   = None
+    location_id:  Optional[int]   = None
+    default_for:  Optional[str]   = None
+    provider:     Optional[str]   = None
+    account_number: Optional[str] = None
+    linked_account_id: Optional[int] = None
     notes:        Optional[str]   = None
 
 
@@ -970,7 +1000,177 @@ def _get_account_or_404(account_id: int, company_id: int, db: Session) -> MoneyA
     return acct
 
 
+def _set_defaults(db: Session, company_id: int, acct: MoneyAccount, default_for: Optional[str]):
+    """A payment method lands in one account only: taking it here removes it from the others."""
+    methods = [m.strip().lower() for m in (default_for or "").split(",") if m.strip()]
+    acct.default_for = ",".join(methods) or None
+    if not methods:
+        return
+    for other in db.query(MoneyAccount).filter(MoneyAccount.company_id == company_id, MoneyAccount.id != acct.id,
+                                              MoneyAccount.default_for.isnot(None)).all():
+        left = [m for m in other.default_for.split(",") if m and m not in methods]
+        other.default_for = ",".join(left) or None
+
+
 # ── Endpoints ─────────────────────────────────────────────────────────────────
+
+@router.post("/accounts/safeboxes", status_code=201)
+def create_location_safeboxes(
+    db: Session = Depends(get_db),
+    current_user=Depends(require_permission("finance:accounts")),
+):
+    """One safebox (cash account) per active business location that has none."""
+    have = {a.location_id for a in db.query(MoneyAccount).filter(
+        MoneyAccount.company_id == current_user.company_id, MoneyAccount.is_active.is_(True),
+        MoneyAccount.location_id.isnot(None)).all()}
+    made = []
+    for loc in db.query(Location).filter(Location.company_id == current_user.company_id, Location.status == "active").all():
+        if loc.id in have:
+            continue
+        name = f"Coffre — {loc.name}"
+        if db.query(MoneyAccount).filter_by(company_id=current_user.company_id, name=name, is_active=True).first():
+            continue
+        acct = MoneyAccount(company_id=current_user.company_id, name=name, type="safebox",
+                            currency=(getattr(loc, "currency", None) or "XAF"), opening_balance=0, current_balance=0,
+                            location_id=loc.id)
+        db.add(acct)
+        made.append(name)
+    db.commit()
+    return {"created": made}
+
+
+@router.get("/unassigned")
+def list_unassigned(
+    db: Session = Depends(get_db),
+    current_user=Depends(require_permission("finance:accounts")),
+):
+    """Money received or paid that is in no account or safebox: to be put in one."""
+    cid = current_user.company_id
+    out = []
+    for kind, model, status in (("income", IncomeRecord, "received"), ("expense", FinanceExpense, "paid")):
+        for r in db.query(model).filter(model.company_id == cid, model.deleted_at.is_(None),
+                                        model.status == status, model.money_account_id.is_(None)).order_by(model.date.desc()).all():
+            out.append({"kind": kind, "id": r.id, "date": r.date.date().isoformat() if r.date else None,
+                        "description": r.description, "amount": float(r.amount), "currency": r.currency,
+                        "amount_base": float(r.amount_base or 0), "payment_method": r.payment_method})
+    return {"items": out, "count": len(out),
+            "total_in": sum(i["amount_base"] for i in out if i["kind"] == "income"),
+            "total_out": sum(i["amount_base"] for i in out if i["kind"] == "expense")}
+
+
+class TransferIn(BaseModel):
+    from_account_id: int
+    to_account_id:   int
+    amount:          float           # in the "from" account's currency
+    amount_to:       Optional[float] = None   # what arrived, if another currency (default: converted)
+    date:            Optional[str]   = None
+    reference:       Optional[str]   = None
+    note:            Optional[str]   = None
+
+
+def _transfer_out(t, accounts):
+    a = {x.id: x for x in accounts}
+    f, to = a.get(t.from_account_id), a.get(t.to_account_id)
+    return {"id": t.id, "date": t.date.date().isoformat(), "amount": float(t.amount), "amount_to": float(t.amount_to),
+            "from": f.name if f else None, "from_currency": f.currency if f else None,
+            "to": to.name if to else None, "to_currency": to.currency if to else None,
+            "from_account_id": t.from_account_id, "to_account_id": t.to_account_id,
+            "reference": t.reference, "note": t.note}
+
+
+@router.get("/transfers")
+def list_transfers(
+    account_id: Optional[int] = None,
+    limit: int = 200,
+    db: Session = Depends(get_db),
+    current_user=Depends(require_permission("finance:accounts")),
+):
+    from sqlalchemy import or_
+    q = db.query(MoneyTransfer).filter(MoneyTransfer.company_id == current_user.company_id, MoneyTransfer.deleted_at.is_(None))
+    if account_id:
+        q = q.filter(or_(MoneyTransfer.from_account_id == account_id, MoneyTransfer.to_account_id == account_id))
+    rows = q.order_by(MoneyTransfer.date.desc(), MoneyTransfer.id.desc()).limit(limit).all()
+    accounts = db.query(MoneyAccount).filter_by(company_id=current_user.company_id).all()
+    return [_transfer_out(t, accounts) for t in rows]
+
+
+@router.post("/transfers", status_code=201)
+def create_transfer(
+    body: TransferIn,
+    db: Session = Depends(get_db),
+    current_user=Depends(require_permission("finance:accounts")),
+):
+    """Move money between two business accounts, e.g. a location safebox to the bank."""
+    if body.from_account_id == body.to_account_id:
+        raise HTTPException(422, "Choose two different accounts")
+    if body.amount <= 0:
+        raise HTTPException(422, "Enter the amount")
+    f = _get_account_or_404(body.from_account_id, current_user.company_id, db)
+    to = _get_account_or_404(body.to_account_id, current_user.company_id, db)
+    if body.amount_to and body.amount_to > 0:
+        arrived = body.amount_to
+    elif f.currency == to.currency:
+        arrived = body.amount
+    else:
+        from app.modules.finance.ledger import _rate
+        arrived = body.amount * _rate(db, f.currency) / (_rate(db, to.currency) or 1)
+    t = MoneyTransfer(company_id=current_user.company_id, date=_parse_date(body.date) or datetime.utcnow(),
+                      from_account_id=f.id, to_account_id=to.id, amount=body.amount, amount_to=round(arrived, 2),
+                      reference=body.reference, note=body.note, created_by=current_user.id)
+    f.current_balance = float(f.current_balance or 0) - body.amount
+    to.current_balance = float(to.current_balance or 0) + float(t.amount_to)
+    db.add(t)
+    db.commit()
+    db.refresh(t)
+    return _transfer_out(t, [f, to])
+
+
+@router.delete("/transfers/{transfer_id}", status_code=204)
+def delete_transfer(
+    transfer_id: int,
+    db: Session = Depends(get_db),
+    current_user=Depends(require_permission("finance:accounts")),
+):
+    t = db.query(MoneyTransfer).filter_by(id=transfer_id, company_id=current_user.company_id, deleted_at=None).first()
+    if not t:
+        raise HTTPException(404, "Transfer not found")
+    f = db.get(MoneyAccount, t.from_account_id)
+    to = db.get(MoneyAccount, t.to_account_id)
+    if f:
+        f.current_balance = float(f.current_balance or 0) + float(t.amount)
+    if to:
+        to.current_balance = float(to.current_balance or 0) - float(t.amount_to)
+    t.deleted_at = datetime.utcnow()
+    db.commit()
+
+
+class AssignIn(BaseModel):
+    kind: str          # income | expense
+    id:   int
+    money_account_id: int
+
+
+@router.post("/assign")
+def assign_to_account(
+    body: AssignIn,
+    db: Session = Depends(get_db),
+    current_user=Depends(require_permission("finance:accounts")),
+):
+    """Put money that is in no account into one: its balance moves."""
+    model = IncomeRecord if body.kind == "income" else FinanceExpense if body.kind == "expense" else None
+    if not model:
+        raise HTTPException(422, "kind must be income or expense")
+    rec = db.query(model).filter_by(id=body.id, company_id=current_user.company_id, deleted_at=None).first()
+    if not rec:
+        raise HTTPException(404, "Entry not found")
+    if rec.money_account_id:
+        raise HTTPException(400, "Already in an account")
+    acc = _get_account_or_404(body.money_account_id, current_user.company_id, db)
+    rec.money_account_id = acc.id
+    _move(db, acc, rec.amount, rec.currency, rec.amount_base, +1 if body.kind == "income" else -1)
+    db.commit()
+    return {"ok": True, "account": acc.name, "balance": float(acc.current_balance)}
+
 
 @router.get("/accounts")
 def list_money_accounts(
@@ -985,7 +1185,7 @@ def list_money_accounts(
     )
 
     summary: dict[str, float] = {
-        "cash": 0.0, "bank": 0.0, "mobile_money": 0.0, "other": 0.0
+        "cash": 0.0, "safebox": 0.0, "bank": 0.0, "mobile_money": 0.0, "zelle": 0.0, "other": 0.0
     }
     for a in accounts:
         key = a.type if a.type in summary else "other"
@@ -1021,9 +1221,15 @@ def create_money_account(
         currency=body.currency,
         opening_balance=body.opening_balance,
         current_balance=body.opening_balance,
+        location_id=body.location_id,
+        provider=body.provider,
+        account_number=body.account_number,
+        linked_account_id=body.linked_account_id,
         notes=body.notes,
     )
     db.add(acct)
+    db.flush()
+    _set_defaults(db, current_user.company_id, acct, body.default_for)
     db.commit()
     db.refresh(acct)
     return acct
@@ -1046,7 +1252,10 @@ def update_money_account(
     current_user=Depends(require_permission("finance:accounts")),
 ):
     acct = _get_account_or_404(account_id, current_user.company_id, db)
-    for k, v in body.model_dump(exclude_unset=True).items():
+    patch = body.model_dump(exclude_unset=True)
+    if "default_for" in patch:
+        _set_defaults(db, current_user.company_id, acct, patch.pop("default_for"))
+    for k, v in patch.items():
         setattr(acct, k, v)
     acct.updated_at = datetime.utcnow()
     db.commit()
@@ -1216,15 +1425,13 @@ def pay_expense(
         raise HTTPException(404, "Expense not found")
     if e.status == "paid":
         return e
-    e.status = "paid"
     e.payment_method = payment_method
+    e.status = "paid"
     if paid_on:
         e.date = datetime(paid_on.year, paid_on.month, paid_on.day, 12)
-    if money_account_id:
-        acc = db.query(MoneyAccount).filter_by(id=money_account_id, company_id=current_user.company_id).first()
-        if acc:
-            e.money_account_id = acc.id
-            acc.current_balance = float(acc.current_balance or 0) - float(e.amount_base or 0)
+    acc = _account_for(db, current_user.company_id, money_account_id, payment_method)
+    e.money_account_id = acc.id
+    _move(db, acc, e.amount, e.currency, e.amount_base, -1)
     db.commit()
     db.refresh(e)
     return e

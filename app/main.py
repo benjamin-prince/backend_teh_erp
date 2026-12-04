@@ -70,7 +70,7 @@ from app.modules.finance.models import (  # noqa: F401
 from app.modules.insurance.models import (  # noqa: F401
     InsurancePlan, InsurancePolicy, InsuranceClaim
 )
-from app.modules.finance.extended_models import Location, MoneyAccount, IncomeRecord, FinanceExpense, Receivable, BudgetLine
+from app.modules.finance.extended_models import Location, MoneyAccount, IncomeRecord, FinanceExpense, Receivable, BudgetLine, MoneyTransfer
 from app.modules.autopark.models import (  # noqa: F401
     Vehicle, FuelLog, VehicleMaintenance, VehicleDocument, VehicleAssignment
 )
@@ -148,6 +148,10 @@ async def lifespan(app: FastAPI):
         for _stmt in (
             # Finance entries posted automatically from a payment carry where they came from.
             "ALTER TABLE debts ADD COLUMN IF NOT EXISTS stress VARCHAR(10)",
+            "ALTER TABLE money_accounts ADD COLUMN IF NOT EXISTS default_for VARCHAR(200)",
+            "ALTER TABLE money_accounts ADD COLUMN IF NOT EXISTS provider VARCHAR(100)",
+            "ALTER TABLE money_accounts ADD COLUMN IF NOT EXISTS account_number VARCHAR(100)",
+            "ALTER TABLE money_accounts ADD COLUMN IF NOT EXISTS linked_account_id INTEGER",
             # Some debts have no fixed date to be paid.
             "ALTER TABLE debts ALTER COLUMN deadline_date DROP NOT NULL",
             "ALTER TABLE finance_expenses ADD COLUMN IF NOT EXISTS stress VARCHAR(10)",

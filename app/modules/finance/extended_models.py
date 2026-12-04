@@ -39,12 +39,33 @@ class MoneyAccount(Base):
     currency        = Column(String(10),  nullable=False, default="XAF")
     opening_balance = Column(Numeric(16,2), nullable=False, default=0)
     current_balance = Column(Numeric(16,2), nullable=False, default=0)
-    location_id     = Column(Integer, ForeignKey("locations.id"), nullable=True)
+    location_id     = Column(Integer, ForeignKey("locations.id"), nullable=True)   # a location's safebox
+    default_for     = Column(String(200), nullable=True)   # payment methods that land here: "cash,mobile_money" ("*" = any)
+    provider        = Column(String(100), nullable=True)   # bank name, Orange Money / MTN MoMo, Zelle
+    account_number  = Column(String(100), nullable=True)   # account no., phone number (mobile money), Zelle email/phone
+    linked_account_id = Column(Integer, nullable=True)     # Zelle: the bank account it is linked to
     is_active       = Column(Boolean, nullable=False, default=True)
     notes           = Column(Text, nullable=True)
     created_at      = Column(DateTime, nullable=False, default=datetime.utcnow)
     updated_at      = Column(DateTime, nullable=False, default=datetime.utcnow, onupdate=datetime.utcnow)
     location = relationship("Location", back_populates="money_accounts")
+
+class MoneyTransfer(Base):
+    """Money moved between two business accounts (safebox -> bank, MoMo -> safebox…): not income, not expense."""
+    __tablename__ = "money_transfers"
+    id              = Column(Integer, primary_key=True)
+    company_id      = Column(Integer, ForeignKey("companies.id"), nullable=False)
+    date            = Column(DateTime, nullable=False)
+    from_account_id = Column(Integer, ForeignKey("money_accounts.id"), nullable=False)
+    to_account_id   = Column(Integer, ForeignKey("money_accounts.id"), nullable=False)
+    amount          = Column(Numeric(16,2), nullable=False)   # in the "from" account's currency
+    amount_to       = Column(Numeric(16,2), nullable=False)   # what arrived, in the "to" account's currency
+    reference       = Column(String(200), nullable=True)
+    note            = Column(Text, nullable=True)
+    created_by      = Column(Integer, ForeignKey("users.id"), nullable=False)
+    created_at      = Column(DateTime, nullable=False, default=datetime.utcnow)
+    deleted_at      = Column(DateTime, nullable=True)
+
 
 class IncomeRecord(Base):
     __tablename__ = "income"
