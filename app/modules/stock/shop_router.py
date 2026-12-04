@@ -175,6 +175,18 @@ def get_shop_product(product_id: int, db: Session = Depends(get_db)):
     return _to_shop_out(product, db)
 
 
+@router.get("/stores")
+def list_shop_stores(db: Session = Depends(get_db)):
+    """Our shops in Cameroon where a customer can collect an order (pay at the counter)."""
+    rows = (
+        db.query(Location)
+        .filter(Location.status == "active", func.lower(Location.country) == "cameroon")
+        .order_by(Location.id)
+        .all()
+    )
+    return [{"name": l.name, "city": (l.city or "").strip(), "address": (l.address or "").strip()} for l in rows]
+
+
 @router.get("/brands")
 def list_shop_brands(db: Session = Depends(get_db)):
     """Brands that have published products, with a count."""

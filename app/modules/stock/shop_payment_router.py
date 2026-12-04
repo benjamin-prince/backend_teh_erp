@@ -157,6 +157,15 @@ async def create_checkout(body: CheckoutRequest, db: Session = Depends(get_db)):
         raise HTTPException(400, "payment_method must be fapshi | paypal | cod | pickup")
     if method == "pickup" and not (body.pickup_location or "").strip():
         raise HTTPException(400, "Choisissez la boutique où vous retirez la commande.")
+    if method == "pickup":
+        from sqlalchemy import func
+        from app.modules.finance.extended_models import Location
+        ok = db.query(Location.id).filter(
+            Location.status == "active", func.lower(Location.country) == "cameroon",
+            Location.name == body.pickup_location.strip(),
+        ).first()
+        if not ok:
+            raise HTTPException(400, "Boutique de retrait inconnue.")
     if not body.items:
         raise HTTPException(400, "Le panier est vide")
 
