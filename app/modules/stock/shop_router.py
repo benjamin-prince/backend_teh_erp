@@ -75,7 +75,7 @@ def list_shop_products(
     condition: Optional[str] = Query(None, description="new, used (grades A/B/C), refurbished, or an exact grade"),
     featured: Optional[bool] = Query(None),
     in_stock: Optional[bool] = Query(None, description="Only products with stock"),
-    sort:     Optional[str] = Query(None, description="new | price_asc | price_desc"),
+    sort:     Optional[str] = Query(None, description="new | price_asc | price_desc | deals"),
     exclude:  Optional[int] = Query(None, description="Leave this product out (related products)"),
     page:     int = Query(1, ge=1),
     per_page: int = Query(24, ge=1, le=100),
@@ -136,7 +136,11 @@ def list_shop_products(
                 q = q.filter(or_(*[_word_match(w) for w in words]))
 
     total = q.count()
+    if sort == "deals":
+        q = q.filter(Product.compare_price.isnot(None), Product.sell_price.isnot(None),
+                     Product.compare_price > Product.sell_price)
     order = {
+        "deals":      [(Product.sell_price / Product.compare_price).asc(), Product.id.desc()],
         "price_asc":  [Product.sell_price.asc(), Product.id.desc()],
         "price_desc": [Product.sell_price.desc(), Product.id.desc()],
         "new":        [Product.id.desc()],
