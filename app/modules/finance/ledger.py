@@ -1,7 +1,8 @@
 """Every movement of money lands in Finance: money in is an IncomeRecord, money out a FinanceExpense.
 
-A session hook watches the places the ERP records money moving (invoice payments, rental payments,
-debt repayments, container expenses, commission payouts, insurance claims) and writes or removes the
+A session hook watches the places the ERP records money moving (invoice payments for shipments,
+orders and projects, rental payments, online shop orders, debt repayments, container expenses,
+commission payouts, insurance claims) and writes or removes the
 matching Finance entry, so no screen has to remember to. Each entry carries `source` ("payment:12")
 so it is written once and removed with what it came from.
 """
@@ -87,6 +88,9 @@ def _income(db, nums, *, source, company_id, branch_id=None, when, amount, curre
             ref_model, ref_id, ref_label, method, user_id, customer_id=None, tracking_number=None):
     if not amount or _exists(db, IncomeRecord, source):
         return
+    creator = _user(db, company_id, user_id)
+    if not creator:   # never break the payment itself
+        return
     rate = _rate(db, currency)
     db.add(IncomeRecord(
         company_id=company_id, branch_id=branch_id,
@@ -96,13 +100,16 @@ def _income(db, nums, *, source, company_id, branch_id=None, when, amount, curre
         customer_id=customer_id, tracking_number=tracking_number,
         amount=float(amount), currency=(currency or "XAF").upper(), exchange_rate=rate,
         amount_base=float(amount) * rate, payment_method=method or "cash", status="received",
-        created_by=_user(db, company_id, user_id), source=source,
+        created_by=creator, source=source,
     ))
 
 
 def _expense(db, nums, *, source, company_id, branch_id=None, when, amount, currency, description, category,
              ref_model, ref_id, ref_label, method, user_id, customer_id=None):
     if not amount or _exists(db, FinanceExpense, source):
+        return
+    creator = _user(db, company_id, user_id)
+    if not creator:   # never break the payment itself
         return
     rate = _rate(db, currency)
     db.add(FinanceExpense(
@@ -113,7 +120,7 @@ def _expense(db, nums, *, source, company_id, branch_id=None, when, amount, curr
         customer_id=customer_id,
         amount=float(amount), currency=(currency or "XAF").upper(), exchange_rate=rate,
         amount_base=float(amount) * rate, payment_method=method or "cash", status="paid",
-        created_by=_user(db, company_id, user_id), source=source,
+        created_by=creator, source=source,
     ))
 
 
@@ -192,6 +199,28 @@ def _post_claim(db, nums, c):
              ref_model="insurance_claim", ref_id=c.id, ref_label=c.claim_number, customer_id=c.customer_id)
 
 
+def _shop_company(db) -> int | None:
+    from app.modules.companies.models import Company
+    c = db.query(Company.id).filter(Company.code == "TEHTEK").first() or db.query(Company.id).order_by(Company.id).first()
+    return c[0] if c else None
+
+
+def _post_shop_order(db, nums, o):
+    """Online shop order: paid by Fapshi/PayPal, or cash collected on delivery (COD)."""
+    cid = _shop_company(db)
+    if not cid:
+        return
+    cod = o.payment_method == "cod"
+    _income(db, nums, source=f"shop_order:{o.id}", company_id=cid, when=o.updated_at or o.created_at,
+            amount=o.subtotal, currency="XAF", method="cash" if cod else o.payment_method, user_id=None,
+            description=f"Boutique en ligne {o.order_ref} — {o.customer_name}{' (paiement à la livraison)' if cod else ''}",
+            category="shop", ref_model="shop_order", ref_id=o.id, ref_label=o.order_ref)
+
+
+def _shop_paid(o) -> bool:
+    return o.payment_status == "paid" or (o.payment_method == "cod" and o.status == "delivered")
+
+
 def _kinds():
     from app.modules.commissions.models import CommissionPayout
     from app.modules.finance.models import DebtPayment, Expense, Payment
@@ -202,8 +231,15 @@ def _kinds():
 
 def _after_flush(session: Session, _ctx):
     Payment, RentalPayment, DebtPayment, Expense, CommissionPayout, InsuranceClaim = _kinds()
+    from app.modules.stock.shop_order_models import ShopOrder
     nums = _Numbers()
     with session.no_autoflush:
+        for o in list(session.new) + list(session.dirty):
+            if isinstance(o, ShopOrder):
+                if _shop_paid(o):
+                    _post_shop_order(session, nums, o)
+                elif o.payment_status in ("cancelled", "failed", "refunded") or o.status == "cancelled":
+                    _remove(session, f"shop_order:{o.id}")
         for o in list(session.new):
             if isinstance(o, Payment):
                 _post_invoice_payment(session, nums, o)
@@ -268,6 +304,10 @@ def backfill(db: Session) -> int:
                 _post_payout(db, nums, p)
         for c in db.query(InsuranceClaim).filter(InsuranceClaim.status == "paid").all():
             _post_claim(db, nums, c)
+        from app.modules.stock.shop_order_models import ShopOrder
+        for o in db.query(ShopOrder).all():
+            if _shop_paid(o):
+                _post_shop_order(db, nums, o)
     n = len(db.new) - before
     db.commit()
     return n

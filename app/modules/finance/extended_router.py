@@ -733,6 +733,18 @@ def collect_receivable(
     rec.balance_due  = max(0, float(rec.amount) - float(rec.paid_amount))
     rec.status       = "collected" if rec.balance_due <= 0 else "partial"
     rec.updated_at   = datetime.utcnow()
+    # Money in is income.
+    rate = float(rec.exchange_rate or 1)
+    db.add(IncomeRecord(
+        company_id=current_user.company_id, branch_id=current_user.branch_id,
+        income_number=_next_number(db, IncomeRecord, IncomeRecord.company_id, "INC", current_user.company_id),
+        date=datetime.utcnow(), description=f"Encaissement {rec.receivable_number} — {rec.client_name}",
+        category="receivables", ref_model="receivable", ref_id=rec.id, ref_label=rec.ref_label or rec.receivable_number,
+        customer_id=rec.client_id, amount=body.amount, currency=rec.currency or "XAF", exchange_rate=rate,
+        amount_base=body.amount * rate, payment_method=body.payment_method,
+        money_account_id=body.money_account_id or None, status="received", notes=body.note,
+        created_by=current_user.id, source=f"receivable:{rec.id}",
+    ))
     # Credit account
     acc = db.query(MoneyAccount).filter_by(id=body.money_account_id, company_id=current_user.company_id).first()
     if acc:
