@@ -570,6 +570,7 @@ class DebtCreate(BaseModel):
     next_due_date:       Optional[datetime] = None
     status:              str             = "active"
     stress:              Optional[str]   = None      # calm | worry | high
+    worst_case:          Optional[str]   = None      # what happens if not paid on time
     notes:               Optional[str]   = None
 
 
@@ -590,6 +591,7 @@ class DebtUpdate(BaseModel):
     next_due_date:       Optional[datetime] = None
     status:              Optional[str]      = None
     stress:              Optional[str]      = None
+    worst_case:          Optional[str]      = None
     notes:               Optional[str]      = None
 
 
@@ -637,9 +639,7 @@ def create_debt(
     current_user=Depends(require_permission("finance:debt")),
 ):
     installment = body.installment_amount or body.monthly_payment or 0
-    deadline    = body.deadline_date or body.end_date
-    if not deadline:
-        raise HTTPException(400, "deadline_date (or end_date) is required")
+    deadline    = body.deadline_date or body.end_date   # None: no fixed date to be paid
     outstanding = body.outstanding if body.outstanding is not None else body.principal
     d = Debt(
         company_id=current_user.company_id,
@@ -664,6 +664,7 @@ def create_debt(
         next_due_date=body.next_due_date,
         status=body.status,
         stress=body.stress,
+        worst_case=body.worst_case,
         notes=body.notes,
         created_by=current_user.id,
     )

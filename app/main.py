@@ -148,7 +148,11 @@ async def lifespan(app: FastAPI):
         for _stmt in (
             # Finance entries posted automatically from a payment carry where they came from.
             "ALTER TABLE debts ADD COLUMN IF NOT EXISTS stress VARCHAR(10)",
+            # Some debts have no fixed date to be paid.
+            "ALTER TABLE debts ALTER COLUMN deadline_date DROP NOT NULL",
             "ALTER TABLE finance_expenses ADD COLUMN IF NOT EXISTS stress VARCHAR(10)",
+            "ALTER TABLE debts ADD COLUMN IF NOT EXISTS worst_case TEXT",
+            "ALTER TABLE finance_expenses ADD COLUMN IF NOT EXISTS worst_case TEXT",
             "ALTER TABLE income ADD COLUMN IF NOT EXISTS source VARCHAR(60)",
             "ALTER TABLE finance_expenses ADD COLUMN IF NOT EXISTS source VARCHAR(60)",
             "CREATE INDEX IF NOT EXISTS ix_income_source ON income (source)",
