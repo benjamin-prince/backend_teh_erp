@@ -71,8 +71,9 @@ UNITS = ["pcs", "kg", "g", "m", "cm", "l", "ml", "box", "set", "pair", "roll", "
 def generate_sku(db: Session, category: str, brand: str | None, company_id: int) -> str:
     cat_code = CAT_PREFIX.get(category, "OTH")
 
-    if brand and brand.strip():
-        brand_code = brand.strip()[:3].upper()
+    letters = "".join(c for c in (brand or "") if c.isalnum())
+    if letters:
+        brand_code = letters[:3].upper()   # "TP-Link" -> TPL, not "TP-"
         prefix = f"{cat_code}-{brand_code}-"
     else:
         prefix = f"{cat_code}-"
