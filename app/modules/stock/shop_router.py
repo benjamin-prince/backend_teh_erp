@@ -70,12 +70,13 @@ def _to_shop_out(product: Product, db: Session) -> dict:
 def list_shop_products(
     category: Optional[str] = Query(None),
     cat:      Optional[str] = Query(None, description="Same as category (the shop's homepage rows send it)"),
+    sub:      Optional[str] = Query(None, description="Subcategory, or several separated by commas (e.g. desktop,all_in_one)"),
     search:   Optional[str] = Query(None),
     brand:    Optional[str] = Query(None),
     condition: Optional[str] = Query(None, description="new, used (grades A/B/C), refurbished, or an exact grade"),
     featured: Optional[bool] = Query(None),
     in_stock: Optional[bool] = Query(None, description="Only products with stock"),
-    sort:     Optional[str] = Query(None, description="new | price_asc | price_desc | deals"),
+    sort:     Optional[str] = Query(None, description="new | price_asc | price_desc | deals | priced (default: featured, then priced first)"),
     exclude:  Optional[int] = Query(None, description="Leave this product out (related products)"),
     page:     int = Query(1, ge=1),
     per_page: int = Query(24, ge=1, le=100),
@@ -93,6 +94,8 @@ def list_shop_products(
     )
     if category:
         q = q.filter(Product.category == category)
+    if sub:
+        q = q.filter(Product.subcategory.in_([x.strip() for x in sub.split(",") if x.strip()]))
     if featured is True:
         q = q.filter(Product.is_featured == True)  # noqa: E712
     if brand:
@@ -135,16 +138,18 @@ def list_shop_products(
                 # Fallback: at least one word matches — show something rather than nothing
                 q = q.filter(or_(*[_word_match(w) for w in words]))
 
-    total = q.count()
     if sort == "deals":
         q = q.filter(Product.compare_price.isnot(None), Product.sell_price.isnot(None),
                      Product.compare_price > Product.sell_price)
+    total = q.count()
+    # Products with a price come before "price on request" ones, except when sorting by price
+    priced_first = Product.sell_price.is_(None).asc()
     order = {
         "deals":      [(Product.sell_price / Product.compare_price).asc(), Product.id.desc()],
-        "price_asc":  [Product.sell_price.asc(), Product.id.desc()],
-        "price_desc": [Product.sell_price.desc(), Product.id.desc()],
+        "price_asc":  [Product.sell_price.asc().nullslast(), Product.id.desc()],
+        "price_desc": [Product.sell_price.desc().nullslast(), Product.id.desc()],
         "new":        [Product.id.desc()],
-    }.get(sort or "", [Product.is_featured.desc(), Product.id.desc()])
+    }.get(sort or "", [Product.is_featured.desc(), priced_first, Product.id.desc()])  # default, also sort=priced
     products = (
         q.order_by(*order)
         .offset((page - 1) * per_page)

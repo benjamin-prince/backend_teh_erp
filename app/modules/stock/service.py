@@ -38,7 +38,7 @@ CAT_PREFIX: dict[str, str] = {
 SUBCATEGORIES: dict[str, list[str]] = {
     # ── current enum values ────────────────────────────────────────────────
     "electronics":        ["smartphone", "tablet", "smartwatch", "camera", "audio", "gaming", "component", "other"],
-    "it_equipment":       ["laptop", "desktop", "all_in_one", "server", "workstation", "other"],
+    "it_equipment":       ["laptop", "desktop", "all_in_one", "monitor", "server", "workstation", "other"],
     "printer":            ["inkjet", "laser", "multifunction", "label_printer", "plotter", "scanner", "other"],
     "network_equipment":  ["router", "switch", "access_point", "sfp_module", "firewall", "modem", "antenna", "cable", "other"],
     "security_equipment": ["ip_camera", "nvr_dvr", "access_control", "alarm", "sensor", "intercom", "cable", "other"],
