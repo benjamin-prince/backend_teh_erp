@@ -135,6 +135,7 @@ from app.modules.reminders.models import Reminder  # noqa: F401  (create_all)
 from app.modules.reminders.router import router as reminders_router
 from app.modules.ads.models import AdCampaign  # noqa: F401  (create_all)
 from app.modules.ads.router import router as ads_router
+from app.modules.search.router import router as search_router
 
 logger = logging.getLogger("tehtek")
 
@@ -213,6 +214,14 @@ async def lifespan(app: FastAPI):
             "ALTER TABLE invoices ALTER COLUMN delivery_delay_unit TYPE VARCHAR(20)",
         ):
             _conn.execute(_sql_text(_stmt))
+    # One SKU names one product. Created only once the data allows it (a bulk import once gave
+    # many products the same code); until then startup goes on and says why.
+    try:
+        with engine.begin() as _conn:
+            _conn.execute(_sql_text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ux_products_company_sku ON products (company_id, sku) WHERE deleted_at IS NULL"))
+    except Exception as e:  # duplicate SKUs still present
+        logger.warning(f"Unique SKU index not created yet: {str(e).splitlines()[0]}")
     db: Session = SessionLocal()
     try:
         from app.modules.companies.seeds import run_all_seeds
@@ -354,4 +363,5 @@ app.include_router(whatsapp_admin_router)    # whatsapp conversations & leads �
 app.include_router(dreams_router)
 app.include_router(dawn_router)              # authed — Dawn Block Android app
 app.include_router(reminders_router)         # payment/pickup/custom reminders — authenticated
+app.include_router(search_router)            # ⌘K global search — authenticated
 app.include_router(ads_router)               # ad campaigns: spend + lead attribution — authenticated
