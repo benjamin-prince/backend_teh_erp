@@ -32,7 +32,8 @@ router = APIRouter(prefix="/api/v1/dawn", tags=["dawn-block"])
 _LOCAL_DAY: ContextVar[str | None] = ContextVar("dawn_local_day", default=None)
 
 
-async def use_local_day(x_local_date: str | None = Header(default=None)) -> None:
+async def use_local_day(x_local_date: str | None = Header(default=None),
+                        local_date: str | None = Query(default=None, include_in_schema=False)) -> None:
     """Router-wide dependency: pin this request to the caller's calendar day.
 
     Async on purpose. A sync dependency is run in a threadpool, and a ContextVar
@@ -40,6 +41,8 @@ async def use_local_day(x_local_date: str | None = Header(default=None)) -> None
     parent to child. Setting it in the request's own coroutine does reach the
     endpoint, threadpool or not.
     """
+    # A browser page sends ?local_date= instead: the API's CORS rules only let a few headers through.
+    x_local_date = x_local_date or local_date
     if x_local_date and re.fullmatch(r"\d{4}-\d{2}-\d{2}", x_local_date):
         _LOCAL_DAY.set(x_local_date)
     else:
