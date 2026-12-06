@@ -78,15 +78,13 @@ def generate_sku(db: Session, category: str, brand: str | None, company_id: int)
     else:
         prefix = f"{cat_code}-"
 
-    count = (
-        db.query(func.count(Product.id))
-        .filter(
-            Product.company_id == company_id,
-            Product.sku.like(f"{prefix}%"),
-            Product.deleted_at.is_(None),
-        )
-        .scalar()
-    ) or 0
+    # Next number after the highest one in use (deleted products included), not after a count:
+    # a count repeats a code as soon as one product in the middle is gone.
+    count = 0
+    for (sku,) in db.query(Product.sku).filter(Product.company_id == company_id, Product.sku.like(f"{prefix}%")):
+        tail = sku[len(prefix):]
+        if tail.isdigit():
+            count = max(count, int(tail))
 
     candidate = f"{prefix}{count + 1:04d}"
 
