@@ -1,4 +1,5 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 from sqlalchemy import func, extract
 from typing import List, Optional
@@ -8,6 +9,23 @@ from app.core.dependencies import get_current_user
 from . import models, schemas
 
 router = APIRouter(prefix="/api/v1/personal", tags=["Personal Life"])
+
+
+# ── Learn Chinese: spoken phrases ─────────────────────────────────────────────
+
+@router.get("/chinese/audio")
+async def chinese_audio(
+    pinyin: str = Query(..., min_length=1, max_length=300),
+    slow: bool = False,
+    current_user=Depends(get_current_user),
+):
+    """A phrase read aloud from its pinyin (WAV). Phones without a Chinese voice can play it."""
+    from .chinese_tts import speak_wav
+    try:
+        wav = await run_in_threadpool(speak_wav, pinyin.strip(), slow)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return Response(wav, media_type="audio/wav", headers={"Cache-Control": "private, max-age=31536000"})
 
 
 # ── Dashboard ─────────────────────────────────────────────────────────────────
