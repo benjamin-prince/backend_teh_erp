@@ -314,3 +314,12 @@ class DailySummary(Base):
     notes = Column(Text, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())
+
+
+class PersonalKV(Base):
+    """Small personal documents kept on the server: the coach's last review, synced app state."""
+    __tablename__ = "personal_kv"
+
+    key = Column(String(80), primary_key=True)
+    value = Column(Text, nullable=False, default="{}")   # JSON
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())

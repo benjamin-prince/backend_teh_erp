@@ -3,12 +3,56 @@ from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 from sqlalchemy import func, extract
 from typing import List, Optional
+from pydantic import BaseModel
 from datetime import date, datetime, timedelta
 from app.core.database import get_db
-from app.core.dependencies import get_current_user
+from app.core.dependencies import get_current_user, require_superadmin
 from . import models, schemas
 
 router = APIRouter(prefix="/api/v1/personal", tags=["Personal Life"])
+
+
+# ── AI coach (Kimi) ───────────────────────────────────────────────────────────
+
+class CoachIn(BaseModel):
+    local_date: Optional[str] = None
+    context: dict = {}                 # what the app knows: next session plan, Chinese difficulties, supplements
+    message: Optional[str] = None
+    history: list = []
+
+
+def _coach_day(s: Optional[str]) -> date:
+    try:
+        return date.fromisoformat(s) if s else date.today()
+    except ValueError:
+        return date.today()
+
+
+@router.get("/coach/review")
+def coach_last_review(db: Session = Depends(get_db), current_user=Depends(require_superadmin)):
+    from .coach import last_review
+    return last_review(db) or {}
+
+
+@router.post("/coach/review")
+async def coach_review(body: CoachIn, db: Session = Depends(get_db), current_user=Depends(require_superadmin)):
+    from .coach import review
+    try:
+        return await run_in_threadpool(review, db, current_user.id, _coach_day(body.local_date), body.context)
+    except RuntimeError as e:
+        raise HTTPException(502, str(e))
+
+
+@router.post("/coach/chat")
+async def coach_chat(body: CoachIn, db: Session = Depends(get_db), current_user=Depends(require_superadmin)):
+    from .coach import chat
+    if not (body.message or "").strip():
+        raise HTTPException(400, "Empty message")
+    try:
+        reply = await run_in_threadpool(chat, db, current_user.id, _coach_day(body.local_date), body.context, body.message, body.history)
+    except RuntimeError as e:
+        raise HTTPException(502, str(e))
+    return {"reply": reply}
 
 
 # ── Learn Chinese: spoken phrases ─────────────────────────────────────────────
