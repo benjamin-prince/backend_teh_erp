@@ -22,6 +22,8 @@ trains at Planet Fitness at least 4 days a week: 6 sessions per round (Lower A, 
 month 3 Strength (weeks 9-12, first exercise 6-8 reps, 98-100 kg); weeks 4, 8 and 12 are lighter (one set less, -10% weight).
 Each day he chooses Planet Fitness (default; machines, cables, Smith machine, dumbbells only) or home (body weight only).
 Home sessions are tagged @home in the notes and have their own history.
+Trains in the MORNING right after waking (spine stiff the first hour: full warm-up, no loaded bending, no sit-ups).
+His focus, in order: relieve back pain, make the right knee stronger, grow upper and lower body muscle.
 Hereditary RIGHT knee pain when climbing, some back pain: no heavy back squat, heavy floor deadlift, deep lunges or jumps.
 Targets: 3,400 kcal and 180 g protein a day. Supplements: 5 g creatine daily, Isopure whey in a mass shake,
 3 fish oil softgels with a meal, one coffee max (mushroom latte or NeuroKafe), never both Vital Health shakes the same day.
