@@ -296,7 +296,7 @@ def list_sport(
         q = q.filter(models.SportActivity.date <= end_date)
     if activity_type:
         q = q.filter(models.SportActivity.activity_type.ilike(f"%{activity_type}%"))
-    return q.order_by(models.SportActivity.date.desc()).offset(skip).limit(limit).all()
+    return q.order_by(models.SportActivity.date.desc(), models.SportActivity.id.desc()).offset(skip).limit(limit).all()
 
 
 @router.post("/sport", response_model=schemas.SportActivityOut, status_code=201)
