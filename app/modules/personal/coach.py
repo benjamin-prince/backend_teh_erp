@@ -17,7 +17,7 @@ API = os.getenv("MOONSHOT_BASE_URL", "https://api.moonshot.ai/v1")
 MODEL = os.getenv("KIMI_MODEL", "kimi-k3")
 
 PROFILE = """Owner: man, 185 cm, started at 90 kg, goal 100 kg (first time). Lives in the USA (left Cameroon),
-trains at Planet Fitness 4 days a week: Lower A, Upper A, Lower B, Upper B in rotation.
+trains at Planet Fitness 4 days a week (gym days Mon, Tue, Thu, Fri; other days are rest days: no session that day): Lower A, Upper A, Lower B, Upper B in rotation.
 Hereditary knee pain when climbing, some back pain: no heavy back squat, heavy floor deadlift, deep lunges or jumps.
 Targets: 3,400 kcal and 180 g protein a day. Supplements: 5 g creatine daily, Isopure whey in a mass shake,
 3 fish oil softgels with a meal, one coffee max (mushroom latte or NeuroKafe), never both Vital Health shakes the same day.
