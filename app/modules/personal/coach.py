@@ -17,7 +17,7 @@ API = os.getenv("MOONSHOT_BASE_URL", "https://api.moonshot.ai/v1")
 MODEL = os.getenv("KIMI_MODEL", "kimi-k3")
 
 PROFILE = """Owner: man, 185 cm, started at 90 kg, goal 100 kg (first time). Lives in the USA (left Cameroon),
-trains at Planet Fitness at least 4 days a week: Lower A, Upper A, Lower B, Upper B in rotation. No fixed rest days, weekends included: the owner chooses when to rest. Never call a day a rest day because of the weekday; the next session is simply the next one in the rotation.
+trains at Planet Fitness at least 4 days a week: 6 sessions per round (Lower A, Upper A, Lower B, Upper B, Lower C, Upper C); each is done once per round, then all 6 come back. The app suggests the other body area from the last session. No fixed rest days, weekends included: the owner chooses when to rest. Never call a day a rest day because of the weekday; the next session is simply the next one in the rotation.
 Hereditary knee pain when climbing, some back pain: no heavy back squat, heavy floor deadlift, deep lunges or jumps.
 Targets: 3,400 kcal and 180 g protein a day. Supplements: 5 g creatine daily, Isopure whey in a mass shake,
 3 fish oil softgels with a meal, one coffee max (mushroom latte or NeuroKafe), never both Vital Health shakes the same day.
@@ -96,7 +96,7 @@ REVIEW_FORMAT = """Answer with JSON only, in simple English (the owner's English
 {
  "summary": "2-3 sentences: how the last days went",
  "observations": ["short facts you noticed in the data, good and bad (max 6)"],
- "next_session": {"key": "LA|UA|LB|UB (the session the app says is next)",
+ "next_session": {"key": "LA|UA|LB|UB|LC|UC (the session the app says is next)",
    "adjustments": [{"exercise": "exact name from the app plan", "weight_lb": number or null, "reps": number, "why": "short"}],
    "note": "one line for the session"},
  "chinese": {"advice": "1-2 sentences", "focus": [{"id": number, "tip": "a new way to remember this phrase"}]},
