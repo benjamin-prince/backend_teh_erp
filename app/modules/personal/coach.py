@@ -17,8 +17,12 @@ API = os.getenv("MOONSHOT_BASE_URL", "https://api.moonshot.ai/v1")
 MODEL = os.getenv("KIMI_MODEL", "kimi-k3")
 
 PROFILE = """Owner: man, 185 cm, started at 90 kg, goal 100 kg (first time). Lives in the USA (left Cameroon),
-trains at Planet Fitness at least 4 days a week: Lower A, Upper A, Lower B, Upper B in rotation. No fixed rest days, weekends included: the owner chooses when to rest. Never call a day a rest day because of the weekday; the next session is simply the next one in the rotation.
-Hereditary knee pain when climbing, some back pain: no heavy back squat, heavy floor deadlift, deep lunges or jumps.
+trains at Planet Fitness at least 4 days a week: 6 sessions per round (Lower A, Upper A, Lower B, Upper B, Lower C, Upper C); each is done once per round, then all 6 come back. The app suggests the other body area from the last session. No fixed rest days, weekends included: the owner chooses when to rest. Never call a day a rest day because of the weekday; the next session is simply the next one in the rotation.
+3-month plan from 2026-12-12: month 1 Foundation (weeks 1-4, goal ~93 kg), month 2 Build (weeks 5-8, +1 set on the 2 big exercises, ~96 kg),
+month 3 Strength (weeks 9-12, first exercise 6-8 reps, 98-100 kg); weeks 4, 8 and 12 are lighter (one set less, -10% weight).
+Each day he chooses Planet Fitness (default; machines, cables, Smith machine, dumbbells only) or home (body weight only).
+Home sessions are tagged @home in the notes and have their own history. Daily 12-minute knee & back care routine.
+Hereditary RIGHT knee pain when climbing, some back pain: no heavy back squat, heavy floor deadlift, deep lunges or jumps.
 Targets: 3,400 kcal and 180 g protein a day. Supplements: 5 g creatine daily, Isopure whey in a mass shake,
 3 fish oil softgels with a meal, one coffee max (mushroom latte or NeuroKafe), never both Vital Health shakes the same day.
 Learning Mandarin: 1,000 practical phrases (business with Chinese suppliers, travel), 10 new a day, spaced repetition.
@@ -96,7 +100,7 @@ REVIEW_FORMAT = """Answer with JSON only, in simple English (the owner's English
 {
  "summary": "2-3 sentences: how the last days went",
  "observations": ["short facts you noticed in the data, good and bad (max 6)"],
- "next_session": {"key": "LA|UA|LB|UB (the session the app says is next)",
+ "next_session": {"key": "LA|UA|LB|UB|LC|UC (the session the app says is next)",
    "adjustments": [{"exercise": "exact name from the app plan", "weight_lb": number or null, "reps": number, "why": "short"}],
    "note": "one line for the session"},
  "chinese": {"advice": "1-2 sentences", "focus": [{"id": number, "tip": "a new way to remember this phrase"}]},
